@@ -216,6 +216,7 @@ class AppSettings(ServerSettings):
     TORBOX_API_KEY: str | None = None
     SCRAPE_TORRENTSDB: bool | str = False
     SCRAPE_PEERFLIX: bool | str = False
+    SCRAPE_METEOR: bool | str = False
     CUSTOM_HEADER_HTML: str | None = None
     PROXY_DEBRID_STREAM: bool | None = False
     PROXY_DEBRID_STREAM_PASSWORD: str | None = Field(default_factory=_generate_secret)
