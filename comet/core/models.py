@@ -217,6 +217,10 @@ class AppSettings(ServerSettings):
     SCRAPE_TORRENTSDB: bool | str = False
     SCRAPE_PEERFLIX: bool | str = False
     SCRAPE_METEOR: bool | str = False
+    SCRAPE_SOOTIO: bool | str = False
+    SOOTIO_URL: str | list[str] = "https://sooti.info"
+    SOOTIO_PROVIDER: str | None = None
+    SOOTIO_PROVIDER_KEY: str | None = None
     CUSTOM_HEADER_HTML: str | None = None
     PROXY_DEBRID_STREAM: bool | None = False
     PROXY_DEBRID_STREAM_PASSWORD: str | None = Field(default_factory=_generate_secret)
