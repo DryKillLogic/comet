@@ -47,9 +47,9 @@ class SootioScraper(BaseScraper):
                         "infoHash": torrent["_hash"],
                         "fileIndex": None,
                         "seeders": None,
-                        "size": torrent["_size"],
+                        "size": int(float(torrent["_size"])),
                         "tracker": f"Sootio|{tracker}" if tracker else "Sootio",
-                        "sources": None,
+                        "sources": [],
                     }
                 )
         except Exception as e:
