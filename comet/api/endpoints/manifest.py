@@ -23,7 +23,7 @@ router = APIRouter()
 async def manifest(request: Request, b64config: str | None = None):
     base_manifest = {
         "id": settings.ADDON_ID,
-        "description": "Stremio's fastest torrent/debrid search add-on.",
+        "description": settings.ADDON_DESCRIPTION,
         "version": "2.0.0",
         "catalogs": [],
         "resources": [
@@ -34,7 +34,7 @@ async def manifest(request: Request, b64config: str | None = None):
             }
         ],
         "types": ["movie", "series", "anime", "other"],
-        "logo": "https://raw.githubusercontent.com/g0ldyy/comet/refs/heads/main/comet/assets/icon.png",
+        "logo": settings.ADDON_LOGO,
         "background": "https://raw.githubusercontent.com/g0ldyy/comet/refs/heads/main/comet/assets/background.png",
         "behaviorHints": {"configurable": True, "configurationRequired": False},
     }

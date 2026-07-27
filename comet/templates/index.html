@@ -392,28 +392,25 @@
           class="comet-text"
           style="margin: 0; display: flex; align-items: center; line-height: 1"
         >
+         {% if CUSTOM_LOGO_URL %}
           <img
             class="emoji"
-            src="https://fonts.gstatic.com/s/e/notoemoji/latest/1f4ab/512.gif"
+            src="{{CUSTOM_LOGO_URL}}"
             style="margin-right: 10px"
           />
-          Comet
+          {% endif %} {{CUSTOM_ADDON_NAME}}
         </p>
+        {% if CUSTOM_DISCORD_URL %}
         <sl-button
-          href="https://discord.com/invite/UJEqpT42nb"
+          href="{{CUSTOM_DISCORD_URL}}"
           target="_blank"
           size="small"
           pill
-          class="discord-btn"
-          style="display: flex; align-items: center"
-        >
-          <sl-icon
-            slot="prefix"
-            name="discord"
-            style="font-size: 1rem"
+@@ -414,6 +405,7 @@
           ></sl-icon>
           Discord
         </sl-button>
+        {% endif %}
       </div>
       {{CUSTOM_HEADER_HTML|safe}}
     </div>
@@ -1520,8 +1517,13 @@
       </div>
     </div>
 
-    <div class="heart-button" id="support-trigger">
-      <sl-icon name="heart-fill"></sl-icon>
+   <div class="heart-button">
+      <a
+        href="https://www.stremx.net/posts/help-cover-hosting/"
+        target="_blank"
+      >
+        <sl-icon name="heart-fill"></sl-icon>
+      </a>
     </div>
 
     <sl-dialog label="Setup Kodi" id="kodi-dialog" style="--width: 500px">
@@ -1576,7 +1578,7 @@
       </sl-button>
     </sl-dialog>
 
-    <sl-dialog label="Support Comet" id="support-dialog" style="--width: 400px">
+     <!--<sl-dialog label="Support Comet" id="support-dialog" style="--width: 400px">
       <div
         style="
           display: flex;
@@ -1643,5 +1645,6 @@
       const openButton = document.querySelector("#support-trigger");
       openButton.addEventListener("click", () => dialog.show());
     </script>
+     -->
   </body>
 </html>

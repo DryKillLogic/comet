@@ -115,6 +115,8 @@ _POSITIVE_HTTP_OPERATION_FIELDS = (
 class AppSettings(ServerSettings):
     ADDON_ID: str | None = "stremio.comet.fast"
     ADDON_NAME: str | None = "Comet"
+    ADDON_LOGO: str | None = "https://raw.githubusercontent.com/g0ldyy/comet/refs/heads/main/comet/assets/icon.png"
+    ADDON_DESCRIPTION: str | None = "Stremio's fastest torrent/debrid search add-on."
     EXECUTOR_MAX_WORKERS: int | None = 1
     ADMIN_DASHBOARD_PASSWORD: str | None = Field(default_factory=_generate_secret)
     ADMIN_DASHBOARD_SESSION_TTL: int | None = 86400
@@ -221,6 +223,9 @@ class AppSettings(ServerSettings):
     SOOTIO_URL: str | list[str] = "https://sooti.info"
     SOOTIO_PROVIDER: str | None = None
     SOOTIO_PROVIDER_KEY: str | None = None
+    CUSTOM_ADDON_NAME: str | None = "Comet"
+    CUSTOM_LOGO_URL: str | None = "https://fonts.gstatic.com/s/e/notoemoji/latest/1f4ab/512.gif"
+    CUSTOM_DISCORD_URL: str | None = "https://discord.com/invite/UJEqpT42nb"
     CUSTOM_HEADER_HTML: str | None = None
     PROXY_DEBRID_STREAM: bool | None = False
     PROXY_DEBRID_STREAM_PASSWORD: str | None = Field(default_factory=_generate_secret)
