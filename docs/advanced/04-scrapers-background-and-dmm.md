@@ -82,7 +82,10 @@ concurrently across the remaining items (`EXTTO_RESOLVE_CONCURRENCY`, default
 4 — a process-wide cap shared by every concurrent Ext.to scrape) with a
 per-request timeout (`EXTTO_RESOLVE_TIMEOUT`, default 20s) and retries
 transient bridge failures (`EXTTO_RESOLVE_ATTEMPTS`, default 3;
-`EXTTO_RESOLVE_RETRY_DELAY`, default 1s). Each query requests
+`EXTTO_RESOLVE_RETRY_DELAY`, default 1s). Title queries are sent at most
+`EXTTO_SEARCH_CONCURRENCY` at a time (default 2 — again shared process-wide) so
+a burst of aliases queues on the client instead of consuming each request's
+search timeout while waiting for a bridge session. Each query requests
 `EXTTO_RESULT_LIMIT` results (default 50; the bridge caps at 100). After
 `EXTTO_RESOLVE_MAX_FAILURES` consecutive failures (default 6) the scraper stops
 resolving and uses validated search magnets. The resolution phase is capped at

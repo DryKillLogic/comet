@@ -19,6 +19,22 @@ from comet.utils.formatting import normalize_info_hash
 _TORZNAB_ATTR = "{http://torznab.com/schemas/2015/feed}attr"
 _RESOLVE_SEMAPHORES = weakref.WeakKeyDictionary()
 _RESOLVE_SEMAPHORES_LOCK = threading.Lock()
+_SEARCH_SEMAPHORES = weakref.WeakKeyDictionary()
+_SEARCH_SEMAPHORES_LOCK = threading.Lock()
+
+
+def _search_semaphore() -> asyncio.Semaphore:
+    """Share one in-flight search cap across concurrent Ext.to scrapes."""
+
+    loop = asyncio.get_running_loop()
+    with _SEARCH_SEMAPHORES_LOCK:
+        semaphore = _SEARCH_SEMAPHORES.get(loop)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(
+                settings.EXTTO_SEARCH_CONCURRENCY or 2
+            )
+            _SEARCH_SEMAPHORES[loop] = semaphore
+        return semaphore
 
 
 def _resolve_semaphore() -> asyncio.Semaphore:
@@ -434,11 +450,26 @@ class ExttoScraper(JackettScraper):
         # timeout cancels the scrape and discards everything.
         deadline = loop.time() + max(0.0, outer_timeout - min(2.0, outer_timeout * 0.1))
 
+        search_semaphore = _search_semaphore()
+
+        async def search_one(query: str):
+            # Waiting for a search slot must not consume the request's own
+            # timeout, otherwise queued queries fail before they are sent.
+            if deadline - loop.time() <= 0:
+                raise TimeoutError("Ext.to scrape deadline exceeded before search")
+            async with search_semaphore:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "Ext.to scrape deadline exceeded while queued"
+                    )
+                async with asyncio.timeout(remaining):
+                    return await self._fetch_extto_items(
+                        query, request.media_type
+                    )
+
         result_sets = await gather_with_error_logging(
-            (
-                f"Ext.to query {query!r}",
-                self._fetch_extto_items(query, request.media_type),
-            )
+            (f"Ext.to query {query!r}", search_one(query))
             for query in request.title_queries(include_episode_variants=True)
         )
 

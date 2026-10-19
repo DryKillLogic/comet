@@ -495,6 +495,39 @@ class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
 
         scraper.resolve_download_url.assert_not_awaited()
 
+    async def test_search_queries_are_bounded(self):
+        active = 0
+        peak = 0
+
+        async def fetch(_query, _media_type):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return []
+
+        request = ScrapeRequest(
+            media_type="series",
+            media_id="tt1:1:1",
+            media_only_id="tt1",
+            title="A",
+            season=1,
+            episode=1,
+            search_titles=("A", "B", "C", "D"),
+            context=ScrapeContext.BACKGROUND,
+        )
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper._fetch_extto_items = fetch
+
+        with (
+            patch.object(settings, "EXTTO_SEARCH_CONCURRENCY", 2),
+            patch.object(settings, "EXTTO_BACKGROUND_TIMEOUT", 10.0),
+        ):
+            await scraper.scrape(request)
+
+        self.assertLessEqual(peak, 2)
+
     async def test_duplicate_release_is_resolved_once_across_title_queries(self):
         item = {
             "_title": "Focus 1080p",
