@@ -79,14 +79,17 @@ class ScraperManager:
         if normalized_name in overrides:
             return overrides[normalized_name]
 
-        if (
-            normalized_name == "extto"
-            and context == ScrapeContext.BACKGROUND
-            and settings.EXTTO_BACKGROUND_TIMEOUT
-        ):
-            # Ext.to's bridge resolves magnets through FlareSolverr, so a
-            # search plus resolution routinely exceeds the generic budget.
-            return settings.EXTTO_BACKGROUND_TIMEOUT
+        if normalized_name == "extto":
+            dedicated_timeout = (
+                settings.EXTTO_BACKGROUND_TIMEOUT
+                if context == ScrapeContext.BACKGROUND
+                else settings.EXTTO_LIVE_TIMEOUT
+            )
+            if dedicated_timeout:
+                # Ext.to's bridge resolves magnets through FlareSolverr, so a
+                # cold search plus resolution routinely exceeds the generic
+                # budget in both contexts.
+                return dedicated_timeout
 
         timeout = (
             settings.LIVE_SCRAPE_TIMEOUT

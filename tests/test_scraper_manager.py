@@ -113,20 +113,21 @@ class ScraperManagerTaskTests(unittest.IsolatedAsyncioTestCase):
                 manager._resolve_timeout("Prowlarr", ScrapeContext.LIVE), 20.0
             )
 
-    def test_extto_background_uses_dedicated_default_budget(self):
+    def test_extto_uses_dedicated_default_budgets(self):
         manager = ScraperManager.__new__(ScraperManager)
 
         with (
             patch.object(settings, "LIVE_SCRAPE_TIMEOUT", 10.0),
             patch.object(settings, "BACKGROUND_SCRAPE_TIMEOUT", 60.0),
             patch.object(settings, "EXTTO_BACKGROUND_TIMEOUT", 600.0),
+            patch.object(settings, "EXTTO_LIVE_TIMEOUT", 120.0),
             patch.object(settings, "SCRAPER_TIMEOUT_OVERRIDES", {}),
         ):
             self.assertEqual(
                 manager._resolve_timeout("Extto", ScrapeContext.BACKGROUND), 600.0
             )
             self.assertEqual(
-                manager._resolve_timeout("Extto", ScrapeContext.LIVE), 10.0
+                manager._resolve_timeout("Extto", ScrapeContext.LIVE), 120.0
             )
 
     def test_extto_explicit_override_wins_over_dedicated_default(self):

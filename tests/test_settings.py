@@ -57,9 +57,14 @@ class AppSettingsTests(unittest.TestCase):
 
         self.assertEqual(settings.EXTTO_SEARCH_TIMEOUT, 180)
         self.assertEqual(settings.EXTTO_BACKGROUND_TIMEOUT, 600.0)
+        self.assertEqual(settings.EXTTO_LIVE_TIMEOUT, 120.0)
 
     def test_invalid_extto_timeout_configuration_fails(self):
-        for field in ("EXTTO_SEARCH_TIMEOUT", "EXTTO_BACKGROUND_TIMEOUT"):
+        for field in (
+            "EXTTO_SEARCH_TIMEOUT",
+            "EXTTO_BACKGROUND_TIMEOUT",
+            "EXTTO_LIVE_TIMEOUT",
+        ):
             for value in (True, 0, -1, float("inf")):
                 with self.subTest(field=field, value=value):
                     with self.assertRaises(ValidationError):

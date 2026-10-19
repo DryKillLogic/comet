@@ -189,6 +189,7 @@ class AppSettings(ServerSettings):
     EXTTO_RESULT_LIMIT: int | None = 50
     EXTTO_SEARCH_TIMEOUT: int | None = 180
     EXTTO_BACKGROUND_TIMEOUT: float | None = 600
+    EXTTO_LIVE_TIMEOUT: float | None = 120
     GET_TORRENT_TIMEOUT: int | None = 5
     MAGNET_RESOLVE_TIMEOUT: int | None = 60
     CATALOG_TIMEOUT: int | None = 30
@@ -460,7 +461,9 @@ class AppSettings(ServerSettings):
     def validate_scrape_timeout(cls, value):
         return cls._normalize_scrape_timeout(value)
 
-    @field_validator("EXTTO_BACKGROUND_TIMEOUT", mode="before")
+    @field_validator(
+        "EXTTO_BACKGROUND_TIMEOUT", "EXTTO_LIVE_TIMEOUT", mode="before"
+    )
     def validate_optional_scrape_timeout(cls, value):
         if value is None:
             return None

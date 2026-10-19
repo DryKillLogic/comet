@@ -96,9 +96,11 @@ The bridge resolves each magnet through FlareSolverr and serves requests from a
 single-threaded HTTP server, so raising `EXTTO_RESOLVE_CONCURRENCY` only queues
 work in front of it. Because a search itself can take over a minute, Ext.to uses
 `EXTTO_SEARCH_TIMEOUT` (default 180s) instead of the shared indexer timeout, and
-background scrapes get `EXTTO_BACKGROUND_TIMEOUT` (default 600s) instead of the
-generic 30-second budget. Live scrapes keep `LIVE_SCRAPE_TIMEOUT`, so Ext.to
-works best in background mode (`SCRAPE_EXTTO=background`). Set
+background scrapes get `EXTTO_BACKGROUND_TIMEOUT` (default 600s) and live
+scrapes get `EXTTO_LIVE_TIMEOUT` (default 120s) instead of the generic
+30-second budget. Ext.to still works best in background mode
+(`SCRAPE_EXTTO=background`) because the first search for a title can take
+around 40 seconds; the bridge cache makes repeat searches fast. Set
 `SCRAPER_TIMEOUT_OVERRIDES` only to use a different budget, e.g.
 `{"Extto":900}`.
 

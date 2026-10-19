@@ -410,8 +410,13 @@ class ExttoScraper(JackettScraper):
             return overrides[context_selector]
         if "extto" in overrides:
             return overrides["extto"]
-        if context == ScrapeContext.BACKGROUND and settings.EXTTO_BACKGROUND_TIMEOUT:
-            return settings.EXTTO_BACKGROUND_TIMEOUT
+        dedicated_timeout = (
+            settings.EXTTO_BACKGROUND_TIMEOUT
+            if context == ScrapeContext.BACKGROUND
+            else settings.EXTTO_LIVE_TIMEOUT
+        )
+        if dedicated_timeout:
+            return dedicated_timeout
         return (
             settings.LIVE_SCRAPE_TIMEOUT
             if context == ScrapeContext.LIVE

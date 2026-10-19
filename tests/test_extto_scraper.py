@@ -202,6 +202,16 @@ class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
         scraper.timeout = 42.0
 
         self.assertEqual(scraper._outer_timeout(ScrapeContext.BACKGROUND), 42.0)
+        self.assertEqual(scraper._outer_timeout(ScrapeContext.LIVE), 42.0)
+
+    def test_live_fallback_uses_extto_live_timeout(self):
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+
+        with (
+            patch.object(settings, "SCRAPER_TIMEOUT_OVERRIDES", {}),
+            patch.object(settings, "EXTTO_LIVE_TIMEOUT", 120.0),
+        ):
+            self.assertEqual(scraper._outer_timeout(ScrapeContext.LIVE), 120.0)
 
     async def test_resolve_semaphore_is_shared_per_loop(self):
         from comet.scrapers import extto
