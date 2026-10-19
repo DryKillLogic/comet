@@ -61,14 +61,23 @@ def alternate_title_match(torrent_title: str, title: str, aliases) -> bool:
     Releases (common for anime / RU scene) often list several titles separated
     by "/", e.g. "Инициал «Ди» / Initial D: Second Stage / Второй этап". RTN
     only parses the first one, so a non-English first title fails title_match.
-    Here we split on the separator, strip bracketed metadata from each segment,
-    and try to match each remaining segment against the expected title/aliases.
+    Localized releases also embed the original title in brackets, e.g.
+    "La asistenta (The Housemaid) (2026)" — the parenthesized English title is
+    the real match. Here we try each "/" segment and each bracketed segment
+    against the expected title/aliases.
     """
-    if "/" not in torrent_title:
-        return False
+    segments = []
+    if "/" in torrent_title:
+        segments.extend(
+            _BRACKET_CONTENT.sub(" ", segment).strip()
+            for segment in torrent_title.split("/")
+        )
+    for bracketed in _BRACKET_CONTENT.findall(torrent_title):
+        inner = bracketed[1:-1].strip()
+        if inner:
+            segments.append(inner)
 
-    for segment in torrent_title.split("/"):
-        segment = _BRACKET_CONTENT.sub(" ", segment).strip()
+    for segment in segments:
         if not segment:
             continue
 

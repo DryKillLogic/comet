@@ -6,6 +6,7 @@ from RTN import parse
 from comet.services.filtering import (
     _clone_parsed,
     _normalize_aliases,
+    alternate_title_match,
     exact_alias_match,
     filter_worker,
     settings,
@@ -82,6 +83,37 @@ class AliasFilteringTests(unittest.TestCase):
             )
 
         self.assertEqual(actual[0]["parsed"].languages, ["it"])
+
+
+class AlternateTitleMatchTests(unittest.TestCase):
+    def test_bracketed_original_title_matches(self):
+        # "La asistenta (The Housemaid) (2026) [Bluray 1080p][Esp]" — RTN parses
+        # the Spanish main title; the English title in parentheses is the match.
+        self.assertTrue(
+            alternate_title_match(
+                "La asistenta (The Housemaid) (2026) [Bluray 1080p][Esp]",
+                "The Housemaid",
+                {},
+            )
+        )
+
+    def test_slash_separated_titles_still_match(self):
+        self.assertTrue(
+            alternate_title_match(
+                "Инициал «Ди» / Initial D: Second Stage / Второй этап",
+                "Initial D: Second Stage",
+                {},
+            )
+        )
+
+    def test_unrelated_brackets_do_not_match(self):
+        self.assertFalse(
+            alternate_title_match(
+                "Some Other Movie (2026) [Bluray 1080p][Esp]",
+                "The Housemaid",
+                {},
+            )
+        )
 
 
 if __name__ == "__main__":
