@@ -58,6 +58,40 @@ budgets cover the complete provider operation, including pagination and retries.
 
 Refresh interval is `INDEXER_MANAGER_UPDATE_INTERVAL`.
 
+## Ext.to Torznab Bridge
+
+`ExttoScraper` queries an Ext.to-compatible Torznab bridge directly through
+`EXTTO_URL`; it does not use Jackett or Prowlarr. Enable it with
+`SCRAPE_EXTTO=both` (or a context-specific mode).
+
+Ext.to limits broad searches to 1,000 results. The scraper avoids that upstream
+limit by searching each requested title and its season/episode variants instead
+of catalog-wide terms. It sends the standard Torznab categories advertised by
+the bridge's `t=caps` endpoint (`2000` for movies, `5000` for series) and
+requests results sorted by seeders descending (`sort=seeds&order=desc`).
+Ext.to's native category IDs (`1`/`2`) are not used: in that mode the bridge
+can return group-level magnets shared by distinct releases, which would
+collapse separate torrents under one infohash. Each result is therefore
+resolved to its per-release magnet through the bridge's `t=download` endpoint
+— either the link supplied in the feed or one built from a release details
+link — before processing the torrent. A search-provided magnet is used only as
+a fallback when it matches the release title. Because a single title can
+return many download links, resolution runs concurrently across all of them
+(`EXTTO_RESOLVE_CONCURRENCY`, default 4 — a process-wide cap shared by every
+concurrent Ext.to scrape) with a short per-request timeout
+(`EXTTO_RESOLVE_TIMEOUT`, default 20s) and retries transient bridge failures
+(`EXTTO_RESOLVE_ATTEMPTS`, default 3; `EXTTO_RESOLVE_RETRY_DELAY`, default 1s).
+Each query requests `EXTTO_RESULT_LIMIT` results (default 50; the bridge caps
+at 100). After `EXTTO_RESOLVE_MAX_FAILURES` consecutive failures (default 6)
+the scraper stops resolving and uses validated search magnets, and the
+resolution phase is capped at `EXTTO_RESOLVE_BUDGET` seconds per query
+(default 450) so partial results are returned instead of being cancelled by
+the scraper timeout. Resolved magnets are also checked against the release
+title, so when the bridge returns a sibling release's magnet it is retried and,
+if the mismatch persists, skipped. To scrape a full title's results, run Ext.to
+in background mode and give it a generous budget, e.g.
+`SCRAPE_EXTTO=background` with `SCRAPER_TIMEOUT_OVERRIDES={"Extto":600}`.
+
 ## Torrent Orchestration
 
 `TorrentManager` combines:

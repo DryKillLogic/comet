@@ -1,0 +1,481 @@
+import asyncio
+import base64
+import time
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from comet.core.models import settings
+from comet.scrapers.extto import ExttoScraper
+from comet.scrapers.models import ScrapeRequest
+
+
+class _Response:
+    def __init__(self, body="", status=200, headers=None):
+        self.body = body
+        self.status = status
+        self.headers = headers or {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return None
+
+    async def text(self):
+        return self.body
+
+
+class _Session:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return next(self.responses)
+
+
+class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bridge_download_link_is_resolved_before_processing(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+          <title>Exodus.Gods.and.Kings.2014.1080p</title>
+          <link>https://ext.test/api?t=download&amp;id=1</link>
+          <torznab:attr name="infohash" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />
+          <torznab:attr name="seeders" value="4" />
+          <torznab:attr name="size" value="3260000000" />
+        </item></channel></rss>
+        """
+        magnet = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        session = _Session([_Response(search), _Response(magnet)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        results = await scraper.fetch_extto_results(
+            "Exodus Gods and Kings 2014", "movie"
+        )
+
+        self.assertEqual(results[0]["MagnetUri"], magnet)
+        self.assertIsNone(results[0]["Link"])
+        self.assertEqual(session.calls[0][1]["params"]["cat"], 2000)
+        self.assertEqual(session.calls[0][1]["params"]["sort"], "seeds")
+        self.assertEqual(session.calls[0][1]["params"]["order"], "desc")
+        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(session.calls[1][0], "https://ext.test/api?t=download&id=1")
+        self.assertFalse(session.calls[1][1]["allow_redirects"])
+
+    async def test_bridge_redirect_to_magnet_is_not_followed_as_http(self):
+        magnet = "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        session = _Session([_Response(status=302, headers={"Location": magnet})])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        resolved = await scraper.resolve_download_url(
+            "https://ext.test/api?t=download&id=2"
+        )
+
+        self.assertEqual(resolved, magnet)
+        self.assertFalse(session.calls[0][1]["allow_redirects"])
+
+    async def test_details_redirect_is_retried_until_magnet(self):
+        magnet = "magnet:?xt=urn:btih:" + "f" * 40
+        session = _Session(
+            [
+                _Response(
+                    status=302,
+                    headers={"Location": "https://ext.to/some-release/"},
+                ),
+                _Response(status=302, headers={"Location": magnet}),
+            ]
+        )
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        with patch.object(settings, "EXTTO_RESOLVE_RETRY_DELAY", 0.01):
+            resolved = await scraper.resolve_download_url(
+                "https://ext.test/api?t=download&id=4"
+            )
+
+        self.assertEqual(resolved, magnet)
+        self.assertEqual(len(session.calls), 2)
+
+    async def test_transient_server_error_is_retried(self):
+        magnet = "magnet:?xt=urn:btih:" + "e" * 40
+        session = _Session([_Response(status=504), _Response(magnet)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        with patch.object(settings, "EXTTO_RESOLVE_RETRY_DELAY", 0.01):
+            resolved = await scraper.resolve_download_url(
+                "https://ext.test/api?t=download&id=5"
+            )
+
+        self.assertEqual(resolved, magnet)
+        self.assertEqual(len(session.calls), 2)
+
+    async def test_mismatched_magnet_is_retried(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+          <title>The Housemaid 2025 1080p WEBRip</title>
+          <link>https://ext.test/api?t=download&amp;id=6</link>
+        </item></channel></rss>
+        """
+        wrong = (
+            "magnet:?xt=urn:btih:"
+            + "9" * 40
+            + "&dn=The%20Housemaid%202025%202160p%204k%20WEBRip"
+        )
+        right = (
+            "magnet:?xt=urn:btih:"
+            + "8" * 40
+            + "&dn=The%20Housemaid%202025%201080p%20WEBRip"
+        )
+        session = _Session([_Response(search), _Response(wrong), _Response(right)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        with patch.object(settings, "EXTTO_RESOLVE_RETRY_DELAY", 0.01):
+            results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(results[0]["MagnetUri"], right)
+        self.assertEqual(results[0]["InfoHash"], "8" * 40)
+        self.assertEqual(len(session.calls), 3)
+
+    async def test_mismatched_search_magnet_is_resolved_per_release(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+          <title>The Housemaid 2025 1080p WEBRip</title>
+          <link>https://ext.to/the-housemaid-2025-1080p-webrip/</link>
+          <torznab:attr name="infohash" value="9999999999999999999999999999999999999999" />
+          <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:9999999999999999999999999999999999999999&amp;dn=The%20Housemaid%202025%202160p%204k%20WEBRip" />
+        </item></channel></rss>
+        """
+        right = (
+            "magnet:?xt=urn:btih:"
+            + "8" * 40
+            + "&dn=The%20Housemaid%202025%201080p%20WEBRip"
+        )
+        session = _Session([_Response(search), _Response(right)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(results[0]["MagnetUri"], right)
+        self.assertEqual(results[0]["InfoHash"], "8" * 40)
+        self.assertIn("https://ext.test/api?t=download&guid=", session.calls[1][0])
+
+    def test_magnet_title_validation(self):
+        match = ExttoScraper._magnet_matches_title
+        base = "magnet:?xt=urn:btih:" + "a" * 40
+
+        self.assertTrue(
+            match(
+                base + "&dn=The%20Housemaid%20(2025)%201080p%20WEBRip",
+                "The Housemaid (2025) 1080p WEBRip",
+            )
+        )
+        self.assertFalse(
+            match(
+                base + "&dn=The%20Housemaid%20(2025)%202160p%204k%20WEBRip",
+                "The Housemaid (2025) 1080p WEBRip",
+            )
+        )
+        self.assertFalse(match(base + "&dn=Some%20Other%20Movie", "The Housemaid"))
+        self.assertTrue(match(base, "The Housemaid"))
+
+    async def test_result_limit_is_configurable(self):
+        session = _Session([_Response("<rss><channel /></rss>")])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        with patch.object(settings, "EXTTO_RESULT_LIMIT", 25):
+            await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(session.calls[0][1]["params"]["limit"], 25)
+
+    async def test_resolve_semaphore_is_shared_per_loop(self):
+        from comet.scrapers import extto
+
+        self.assertIs(extto._resolve_semaphore(), extto._resolve_semaphore())
+
+    async def test_circuit_breaker_stops_after_consecutive_failures(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          <item>
+            <title>One 1080p</title>
+            <link>https://ext.test/api?t=download&amp;id=1</link>
+          </item>
+          <item>
+            <title>Two 1080p</title>
+            <link>https://ext.test/api?t=download&amp;id=2</link>
+          </item>
+          <item>
+            <title>Three 1080p</title>
+            <link>https://ext.test/api?t=download&amp;id=3</link>
+          </item>
+        </channel></rss>
+        """
+        session = _Session(
+            [_Response(search)] + [_Response("not a magnet") for _ in range(2)]
+        )
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        with (
+            patch.object(settings, "EXTTO_RESOLVE_CONCURRENCY", 1),
+            patch.object(settings, "EXTTO_RESOLVE_ATTEMPTS", 1),
+            patch.object(settings, "EXTTO_RESOLVE_MAX_FAILURES", 2),
+            patch.object(settings, "EXTTO_RESOLVE_RETRY_DELAY", 0.01),
+            patch.object(settings, "EXTTO_RESOLVE_BUDGET", None),
+        ):
+            results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(results, [])
+        self.assertEqual(len(session.calls), 3)
+
+    async def test_resolution_budget_returns_partial_results(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          <item>
+            <title>One 1080p</title>
+            <link>https://ext.test/api?t=download&amp;id=1</link>
+          </item>
+          <item>
+            <title>Two 1080p</title>
+            <link>https://ext.test/api?t=download&amp;id=2</link>
+          </item>
+        </channel></rss>
+        """
+        session = _Session([_Response(search)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+        fast_magnet = "magnet:?xt=urn:btih:" + "a" * 40
+        slow_magnet = "magnet:?xt=urn:btih:" + "b" * 40
+
+        async def fast(_link, _title=None):
+            return fast_magnet
+
+        async def slow(_link, _title=None):
+            await asyncio.sleep(5)
+            return slow_magnet
+
+        resolutions = iter([fast, slow])
+
+        async def resolve(link, title=None):
+            return await next(resolutions)(link, title)
+
+        scraper.resolve_download_url = AsyncMock(side_effect=resolve)
+
+        started = time.perf_counter()
+        with (
+            patch.object(settings, "EXTTO_RESOLVE_CONCURRENCY", 1),
+            patch.object(settings, "EXTTO_RESOLVE_BUDGET", 0.05),
+        ):
+            results = await scraper.fetch_extto_results("Focus", "movie")
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 2)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["MagnetUri"], fast_magnet)
+
+    async def test_series_query_uses_tv_category(self):
+        session = _Session([_Response("<rss><channel /></rss>")])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        await scraper.fetch_extto_results("Focus S01", "series")
+
+        self.assertEqual(session.calls[0][1]["params"]["cat"], 5000)
+
+    async def test_infohash_is_derived_from_resolved_magnet(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+          <title>Exodus.Gods.and.Kings.2014.1080p</title>
+          <link>https://ext.test/api?t=download&amp;id=9</link>
+          <torznab:attr name="seeders" value="4" />
+          <torznab:attr name="size" value="3260000000" />
+        </item></channel></rss>
+        """
+        magnet = "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc"
+        session = _Session([_Response(search), _Response(magnet)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        results = await scraper.fetch_extto_results(
+            "Exodus Gods and Kings 2014", "movie"
+        )
+
+        self.assertEqual(results[0]["InfoHash"], "c" * 40)
+
+    async def test_bad_item_is_skipped_without_losing_query(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          <item>
+            <title>Broken Item</title>
+            <link>https://ext.test/api?t=download&amp;id=broken</link>
+          </item>
+          <item>
+            <title>Good Item</title>
+            <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd" />
+            <torznab:attr name="infohash" value="dddddddddddddddddddddddddddddddddddddddd" />
+          </item>
+        </channel></rss>
+        """
+        session = _Session(
+            [_Response(search)]
+            + [_Response("not a magnet") for _ in range(3)]
+        )
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        with patch.object(settings, "EXTTO_RESOLVE_RETRY_DELAY", 0.01):
+            results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["Title"], "Good Item")
+        self.assertEqual(results[0]["InfoHash"], "d" * 40)
+
+    async def test_malformed_seeders_do_not_crash(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+          <title>Junk Seeders</title>
+          <torznab:attr name="infohash" value="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" />
+          <torznab:attr name="seeders" value="N/A" />
+        </item></channel></rss>
+        """
+        session = _Session([_Response(search)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertIsNone(results[0]["Seeders"])
+
+    async def test_all_download_items_are_resolved_concurrently(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          <item>
+            <title>One</title>
+            <link>https://ext.test/api?t=download&amp;id=1</link>
+            <torznab:attr name="infohash" value="1111111111111111111111111111111111111111" />
+          </item>
+          <item>
+            <title>Two</title>
+            <link>https://ext.test/api?t=download&amp;id=2</link>
+            <torznab:attr name="infohash" value="2222222222222222222222222222222222222222" />
+          </item>
+          <item>
+            <title>Three</title>
+            <link>https://ext.test/api?t=download&amp;id=3</link>
+            <torznab:attr name="infohash" value="3333333333333333333333333333333333333333" />
+          </item>
+        </channel></rss>
+        """
+        session = _Session([_Response(search)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+        scraper.resolve_download_url = AsyncMock(
+            side_effect=[
+                "magnet:?xt=urn:btih:" + "a" * 40,
+                "magnet:?xt=urn:btih:" + "b" * 40,
+                "magnet:?xt=urn:btih:" + "c" * 40,
+            ]
+        )
+
+        results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(len(results), 3)
+        self.assertEqual(scraper.resolve_download_url.await_count, 3)
+        self.assertEqual(
+            {result["InfoHash"] for result in results},
+            {"a" * 40, "b" * 40, "c" * 40},
+        )
+
+    async def test_failed_resolution_uses_valid_search_magnet(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+          <item>
+            <title>Valid Magnet 1080p</title>
+            <link>https://ext.test/api?t=download&amp;id=1</link>
+            <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Valid%20Magnet%201080p" />
+          </item>
+          <item>
+            <title>Untrusted Hash 1080p</title>
+            <link>https://ext.test/api?t=download&amp;id=2</link>
+            <torznab:attr name="infohash" value="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" />
+          </item>
+        </channel></rss>
+        """
+        session = _Session(
+            [_Response(search)] + [_Response("not a magnet") for _ in range(6)]
+        )
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        with patch.object(settings, "EXTTO_RESOLVE_RETRY_DELAY", 0.01):
+            results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["Title"], "Valid Magnet 1080p")
+        self.assertEqual(results[0]["InfoHash"], "a" * 40)
+        self.assertIn("dn=Valid%20Magnet%201080p", results[0]["MagnetUri"])
+
+    async def test_base32_magnet_hash_is_normalized_to_hex(self):
+        base32_hash = base64.b32encode(bytes.fromhex("aa" * 20)).decode()
+        magnet = f"magnet:?xt=urn:btih:{base32_hash}"
+        session = _Session([_Response(status=302, headers={"Location": magnet})])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        resolved = await scraper.resolve_download_url(
+            "https://ext.test/api?t=download&id=3"
+        )
+
+        self.assertEqual(resolved, magnet)
+        self.assertEqual(scraper._extract_info_hash(resolved), "aa" * 20)
+
+    async def test_missing_url_skips_scrape(self):
+        scraper = ExttoScraper(None, None, None)
+        scraper.fetch_extto_results = AsyncMock()
+        request = ScrapeRequest(
+            media_type="movie",
+            media_id="tt1",
+            media_only_id="tt1",
+            title="Focus",
+        )
+
+        torrents = await scraper.scrape(request)
+
+        self.assertEqual(torrents, [])
+        scraper.fetch_extto_results.assert_not_awaited()
+
+    async def test_scrape_uses_title_scoped_queries_and_preserves_successes(self):
+        request = ScrapeRequest(
+            media_type="series",
+            media_id="tt123:1:2",
+            media_only_id="tt123",
+            title="English",
+            season=1,
+            episode=2,
+            search_titles=("English", "Italiano"),
+        )
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper.fetch_extto_results = AsyncMock(
+            side_effect=[
+                [{"MagnetUri": "magnet:?xt=urn:btih:" + "a" * 40}],
+                RuntimeError("temporary failure"),
+                [],
+                [],
+                [],
+                [],
+            ]
+        )
+        scraper.process_torrent = AsyncMock(
+            return_value=[
+                {
+                    "title": "Release",
+                    "infoHash": "a" * 40,
+                    "fileIndex": None,
+                    "seeders": 1,
+                    "size": 1,
+                    "tracker": "Ext.to",
+                    "sources": [],
+                }
+            ]
+        )
+
+        torrents = await scraper.scrape(request)
+
+        self.assertEqual([torrent["infoHash"] for torrent in torrents], ["a" * 40])
+        self.assertEqual(
+            {call.args[0] for call in scraper.fetch_extto_results.await_args_list},
+            {"English", "English S01", "English S01E02", "Italiano", "Italiano S01", "Italiano S01E02"},
+        )
+        self.assertTrue(
+            all(call.args[1] == "series" for call in scraper.fetch_extto_results.await_args_list)
+        )

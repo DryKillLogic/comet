@@ -1,0 +1,408 @@
+import asyncio
+import re
+import threading
+import weakref
+import xml.etree.ElementTree as ET
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+
+import aiohttp
+
+from comet.core.constants import INDEXER_TIMEOUT
+from comet.core.logger import logger
+from comet.core.models import settings
+from comet.scrapers.base import deduplicate_torrents, gather_with_error_logging
+from comet.scrapers.jackett import JackettScraper
+from comet.scrapers.models import ScrapeRequest, ScrapeResult
+from comet.utils.formatting import normalize_info_hash
+
+_TORZNAB_ATTR = "{http://torznab.com/schemas/2015/feed}attr"
+_RESOLVE_SEMAPHORES = weakref.WeakKeyDictionary()
+_RESOLVE_SEMAPHORES_LOCK = threading.Lock()
+
+
+def _resolve_semaphore() -> asyncio.Semaphore:
+    """Share one in-flight resolution cap across concurrent Ext.to scrapes."""
+
+    loop = asyncio.get_running_loop()
+    with _RESOLVE_SEMAPHORES_LOCK:
+        semaphore = _RESOLVE_SEMAPHORES.get(loop)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(
+                settings.EXTTO_RESOLVE_CONCURRENCY or 4
+            )
+            _RESOLVE_SEMAPHORES[loop] = semaphore
+        return semaphore
+
+
+class ExttoScraper(JackettScraper):
+    """Search Ext.to's Torznab bridge with title-scoped Comet queries."""
+
+    # Standard Torznab categories advertised by the bridge's t=caps endpoint.
+    # Ext.to's native IDs (1/2) return group-level magnets shared by distinct
+    # releases, so per-release results require standard mode.
+    _CATEGORY_BY_MEDIA_TYPE = {"movie": 2000, "series": 5000}
+
+    # The bridge occasionally returns the magnet of a sibling release instead of
+    # the requested one. These groups distinguish releases that share a title.
+    _QUALITY_TOKEN_GROUPS = (
+        frozenset({"2160p", "4k", "uhd"}),
+        frozenset({"1080p", "1080i"}),
+        frozenset({"720p"}),
+        frozenset({"576p", "480p", "360p"}),
+        frozenset({"hdr", "hdr10", "dv", "dolbyvision"}),
+        frozenset({"x264", "h264", "avc"}),
+        frozenset({"x265", "h265", "hevc"}),
+    )
+    _TITLE_MATCH_THRESHOLD = 0.7
+
+    async def fetch_extto_results(self, query: str, media_type: str) -> list[dict]:
+        category = self._CATEGORY_BY_MEDIA_TYPE[media_type]
+        async with self.session.get(
+            self.url,
+            params={
+                "t": "search",
+                "q": query,
+                "cat": category,
+                "limit": settings.EXTTO_RESULT_LIMIT or 50,
+                "sort": "seeds",
+                "order": "desc",
+            },
+            timeout=INDEXER_TIMEOUT,
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status}")
+            body = await response.text()
+
+        root = ET.fromstring(body)
+        items = []
+        pending = []
+        for element in root.findall(".//item"):
+            parsed = self._parse_item(element)
+            if parsed is None:
+                continue
+            items.append(parsed)
+            if parsed["_needs_resolution"]:
+                pending.append(parsed)
+
+        if pending:
+            semaphore = _resolve_semaphore()
+            max_failures = settings.EXTTO_RESOLVE_MAX_FAILURES or 6
+            failure_state = {"consecutive": 0, "tripped": False}
+
+            async def resolve_one(item):
+                async with semaphore:
+                    if failure_state["tripped"]:
+                        item["_magnet"] = item["_fallback_magnet"]
+                        return
+                    try:
+                        item["_magnet"] = await self.resolve_download_url(
+                            item["_download_url"], item["_title"]
+                        )
+                        failure_state["consecutive"] = 0
+                    except Exception as e:
+                        failure_state["consecutive"] += 1
+                        fallback = item["_fallback_magnet"]
+                        item["_magnet"] = fallback
+                        if failure_state["consecutive"] >= max_failures:
+                            if not failure_state["tripped"]:
+                                failure_state["tripped"] = True
+                                logger.warning(
+                                    "Ext.to: "
+                                    f"{failure_state['consecutive']} consecutive "
+                                    "resolution failures; using search magnets "
+                                    "for remaining items"
+                                )
+                        elif not fallback:
+                            logger.warning(
+                                f"Ext.to: skipping unresolved item "
+                                f"{item['_title']!r}: {type(e).__name__}: {e}"
+                            )
+
+            task_items = {
+                asyncio.create_task(resolve_one(item)): item for item in pending
+            }
+            budget = settings.EXTTO_RESOLVE_BUDGET
+            if budget:
+                _, unfinished = await asyncio.wait(
+                    task_items.keys(), timeout=budget
+                )
+                if unfinished:
+                    logger.warning(
+                        f"Ext.to: resolution budget {budget:g}s exhausted; "
+                        f"{len(unfinished)} items left unresolved"
+                    )
+                    for task in unfinished:
+                        task.cancel()
+                    await asyncio.gather(*unfinished, return_exceptions=True)
+                    for task in unfinished:
+                        item = task_items[task]
+                        if item["_magnet"] is None:
+                            item["_magnet"] = item["_fallback_magnet"]
+            else:
+                await asyncio.gather(*task_items)
+
+        results = []
+        for item in items:
+            magnet = item["_magnet"]
+            info_hash = item["_info_hash"]
+            if magnet:
+                info_hash = self._extract_info_hash(magnet) or info_hash
+            link = None
+            if not magnet and not item["_needs_resolution"]:
+                link = item["_link"] or None
+            if not magnet and not info_hash and not link:
+                continue
+            results.append(
+                {
+                    "Title": item["_title"],
+                    "Link": link,
+                    "InfoHash": info_hash,
+                    "MagnetUri": magnet,
+                    "Seeders": item["_seeders"],
+                    "Size": item["_size"],
+                    "Tracker": item["_tracker"],
+                }
+            )
+        return results
+
+    @staticmethod
+    def _parse_size(value: str | None) -> int | None:
+        try:
+            return int(value) if value else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _parse_seeders(value: str | None) -> int | None:
+        try:
+            return int(value) if value else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _extract_info_hash(magnet_url: str) -> str | None:
+        """Pull the btih infohash out of a magnet URI (mirrors debrid-cacher)."""
+
+        marker = "urn:btih:"
+        index = magnet_url.lower().find(marker)
+        if index < 0:
+            return None
+        rest = magnet_url[index + len(marker) :]
+        hash_characters = []
+        for character in rest:
+            if character.isalnum():
+                hash_characters.append(character)
+            else:
+                break
+        if not hash_characters:
+            return None
+        return normalize_info_hash("".join(hash_characters))
+
+    @staticmethod
+    def _is_download_url(raw_url: str) -> bool:
+        return dict(parse_qsl(urlsplit(raw_url).query)).get("t") == "download"
+
+    def _download_url_for(self, link: str) -> str:
+        """Build a per-release bridge download URL from a details link."""
+
+        if not link:
+            return ""
+        if self._is_download_url(link):
+            return link
+
+        parts = urlsplit(link)
+        hostname = parts.hostname or ""
+        if parts.scheme not in {"http", "https"} or not (
+            hostname == "ext.to" or hostname.endswith(".ext.to")
+        ):
+            return ""
+
+        bridge = urlsplit(self.url)
+        query = dict(parse_qsl(bridge.query))
+        query.update({"t": "download", "guid": link})
+        return urlunsplit(
+            (bridge.scheme, bridge.netloc, bridge.path, urlencode(query), "")
+        )
+
+    def _parse_item(self, element) -> dict | None:
+        """Parse one Torznab <item> without network calls."""
+
+        try:
+            attrs = {
+                attr.get("name"): attr.get("value")
+                for attr in element.findall(f".//{_TORZNAB_ATTR}")
+            }
+            link = element.findtext("link") or ""
+            guid = element.findtext("guid") or ""
+            title = element.findtext("title") or ""
+            magnet = attrs.get("magneturl") or ""
+            if not magnet and guid.lower().startswith("magnet:"):
+                magnet = guid
+            if not magnet and link.lower().startswith("magnet:"):
+                magnet = link
+
+            magnet_matches = bool(magnet) and self._magnet_matches_title(magnet, title)
+            download_url = self._download_url_for(link)
+            info_hash = attrs.get("infohash")
+            if download_url and not magnet_matches:
+                info_hash = None
+            return {
+                "_title": title,
+                "_link": link,
+                # Always prefer a per-release resolution when the bridge exposes
+                # a download URL; search-provided magnets are group-level.
+                "_magnet": None
+                if download_url
+                else (magnet if magnet_matches else None),
+                "_fallback_magnet": magnet if magnet_matches else None,
+                "_info_hash": normalize_info_hash(info_hash) if info_hash else None,
+                "_seeders": self._parse_seeders(attrs.get("seeders")),
+                "_size": self._parse_size(
+                    attrs.get("size") or element.findtext("size")
+                ),
+                "_tracker": attrs.get("indexername") or "Ext.to",
+                "_needs_resolution": bool(download_url),
+                "_download_url": download_url,
+            }
+        except Exception as e:
+            logger.warning(f"Ext.to: skipping malformed item: {type(e).__name__}: {e}")
+            return None
+
+    @classmethod
+    def _release_tokens(cls, value: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9]+", unquote(value).lower()))
+
+    @classmethod
+    def _magnet_matches_title(cls, magnet: str, title: str) -> bool:
+        """Reject magnets the bridge resolved for a sibling release."""
+
+        dn = dict(parse_qsl(urlsplit(magnet).query)).get("dn")
+        if not dn or not title:
+            return True
+
+        magnet_tokens = cls._release_tokens(dn)
+        title_tokens = cls._release_tokens(title)
+        if not magnet_tokens or not title_tokens:
+            return True
+
+        def quality_groups(tokens):
+            return {
+                index
+                for index, group in enumerate(cls._QUALITY_TOKEN_GROUPS)
+                if tokens & group
+            }
+
+        magnet_groups = quality_groups(magnet_tokens)
+        title_groups = quality_groups(title_tokens)
+        if magnet_groups and title_groups and magnet_groups != title_groups:
+            return False
+
+        overlap = len(magnet_tokens & title_tokens)
+        union = len(magnet_tokens | title_tokens)
+        return overlap / union >= cls._TITLE_MATCH_THRESHOLD
+
+    async def resolve_download_url(
+        self, raw_url: str, expected_title: str | None = None
+    ) -> str:
+        """Resolve Ext.to's Torznab download endpoint to its magnet URI.
+
+        The bridge intermittently redirects to the Cloudflare-protected release
+        page or returns 502/504 while Ext.to is slow, so failures are retried
+        before the item is dropped.
+        """
+
+        parts = urlsplit(raw_url)
+        query = dict(parse_qsl(parts.query))
+        query.setdefault("t", "download")
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+
+        attempts = settings.EXTTO_RESOLVE_ATTEMPTS or 3
+        retry_delay = settings.EXTTO_RESOLVE_RETRY_DELAY or 1
+        for attempt in range(1, attempts + 1):
+            try:
+                magnet = await self._resolve_download_url_once(url)
+                if expected_title and not self._magnet_matches_title(
+                    magnet, expected_title
+                ):
+                    raise ValueError(
+                        f"resolved magnet does not match release {expected_title!r}"
+                    )
+                return magnet
+            except Exception as e:
+                if attempt == attempts:
+                    raise
+                logger.warning(
+                    f"Ext.to: resolution attempt {attempt}/{attempts} failed for "
+                    f"{raw_url!r}: {type(e).__name__}: {e}; retrying"
+                )
+                await asyncio.sleep(retry_delay * attempt)
+
+    async def _resolve_download_url_once(self, url: str) -> str:
+        resolve_timeout = aiohttp.ClientTimeout(
+            total=settings.EXTTO_RESOLVE_TIMEOUT or 20
+        )
+        async with self.session.get(
+            url, timeout=resolve_timeout, allow_redirects=False
+        ) as response:
+            location = response.headers.get("Location", "")
+            if 300 <= response.status < 400 and location.lower().startswith("magnet:"):
+                return location
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status}")
+            body = (await response.text()).strip()
+
+        if body.lower().startswith("magnet:"):
+            return body
+
+        root = ET.fromstring(body)
+        for item in root.findall(".//item"):
+            for attr in item.findall(f".//{_TORZNAB_ATTR}"):
+                if attr.get("name") == "magneturl" and attr.get("value"):
+                    return attr.get("value")
+            for value in (item.findtext("link"), item.findtext("guid")):
+                if value and value.lower().startswith("magnet:"):
+                    return value
+        raise ValueError("Ext.to download response did not contain a magnet URI")
+
+    async def scrape(self, request: ScrapeRequest) -> list[ScrapeResult]:
+        if not self.url:
+            logger.warning("Ext.to URL is not configured, skipping scrape.")
+            return []
+
+        result_sets = await gather_with_error_logging(
+            (
+                f"Ext.to query {query!r}",
+                self.fetch_extto_results(query, request.media_type),
+            )
+            for query in request.title_queries(include_episode_variants=True)
+        )
+
+        seen = set()
+        tasks = []
+        for result_set in result_sets:
+            for result in result_set:
+                identity = (
+                    result.get("MagnetUri")
+                    or result.get("Link")
+                    or result.get("InfoHash")
+                )
+                if not identity or identity in seen:
+                    continue
+                seen.add(identity)
+                tasks.append(
+                    (
+                        f"Ext.to result {identity!r}",
+                        self.process_torrent(
+                            result, request.media_only_id, request.season
+                        ),
+                    )
+                )
+
+        torrents: list[ScrapeResult] = []
+        for processed in await gather_with_error_logging(tasks):
+            torrents.extend(
+                torrent
+                for torrent in processed
+                if isinstance(torrent, dict) and torrent.get("infoHash")
+            )
+        return deduplicate_torrents(torrents)

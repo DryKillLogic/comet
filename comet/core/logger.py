@@ -396,6 +396,16 @@ def log_startup_info(settings):
         f"Prowlarr Scraper: {settings.format_scraper_mode(settings.SCRAPE_PROWLARR)}{prowlarr_info}",
     )
 
+    extto_url = (
+        f" - {settings.EXTTO_URL}"
+        if settings.is_any_context_enabled(settings.SCRAPE_EXTTO)
+        else ""
+    )
+    logger.log(
+        "COMET",
+        f"Ext.to Scraper: {settings.format_scraper_mode(settings.SCRAPE_EXTTO)}{extto_url}",
+    )
+
     logger.log("COMET", f"Indexer Manager Timeout: {settings.INDEXER_MANAGER_TIMEOUT}s")
     logger.log(
         "COMET",
