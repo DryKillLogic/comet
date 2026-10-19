@@ -71,26 +71,36 @@ the bridge's `t=caps` endpoint (`2000` for movies, `5000` for series) and
 requests results sorted by seeders descending (`sort=seeds&order=desc`).
 Ext.to's native category IDs (`1`/`2`) are not used: in that mode the bridge
 can return group-level magnets shared by distinct releases, which would
-collapse separate torrents under one infohash. Each result is therefore
-resolved to its per-release magnet through the bridge's `t=download` endpoint
-— either the link supplied in the feed or one built from a release details
-link — before processing the torrent. A search-provided magnet is used only as
-a fallback when it matches the release title. Because a single title can
-return many download links, resolution runs concurrently across all of them
-(`EXTTO_RESOLVE_CONCURRENCY`, default 4 — a process-wide cap shared by every
-concurrent Ext.to scrape) with a short per-request timeout
-(`EXTTO_RESOLVE_TIMEOUT`, default 20s) and retries transient bridge failures
-(`EXTTO_RESOLVE_ATTEMPTS`, default 3; `EXTTO_RESOLVE_RETRY_DELAY`, default 1s).
-Each query requests `EXTTO_RESULT_LIMIT` results (default 50; the bridge caps
-at 100). After `EXTTO_RESOLVE_MAX_FAILURES` consecutive failures (default 6)
-the scraper stops resolving and uses validated search magnets, and the
-resolution phase is capped at `EXTTO_RESOLVE_BUDGET` seconds per query
-(default 450) so partial results are returned instead of being cancelled by
-the scraper timeout. Resolved magnets are also checked against the release
-title, so when the bridge returns a sibling release's magnet it is retried and,
-if the mismatch persists, skipped. To scrape a full title's results, run Ext.to
-in background mode and give it a generous budget, e.g.
-`SCRAPE_EXTTO=background` with `SCRAPER_TIMEOUT_OVERRIDES={"Extto":600}`.
+collapse separate torrents under one infohash. A feed magnet whose display name
+matches the release's own title is already the correct per-release magnet and
+is used as-is. The remaining results are resolved through the bridge's
+`t=download` endpoint — either the link supplied in the feed or one built from
+a release details link — before processing the torrent. The scraper
+deduplicates releases returned by several title queries before resolving them,
+so each magnet costs at most one bridge round-trip per scrape. Resolution runs
+concurrently across the remaining items (`EXTTO_RESOLVE_CONCURRENCY`, default
+4 — a process-wide cap shared by every concurrent Ext.to scrape) with a
+per-request timeout (`EXTTO_RESOLVE_TIMEOUT`, default 20s) and retries
+transient bridge failures (`EXTTO_RESOLVE_ATTEMPTS`, default 3;
+`EXTTO_RESOLVE_RETRY_DELAY`, default 1s). Each query requests
+`EXTTO_RESULT_LIMIT` results (default 50; the bridge caps at 100). After
+`EXTTO_RESOLVE_MAX_FAILURES` consecutive failures (default 6) the scraper stops
+resolving and uses validated search magnets. The resolution phase is capped at
+the smaller of `EXTTO_RESOLVE_BUDGET` seconds (default 450) and the scraper's
+own timeout minus a safety margin, so partial results are returned instead of
+being cancelled by the scraper timeout. Resolved magnets are also checked
+against the release title, so when the bridge returns a sibling release's
+magnet it is retried and, if the mismatch persists, skipped.
+
+The bridge resolves each magnet through FlareSolverr and serves requests from a
+single-threaded HTTP server, so raising `EXTTO_RESOLVE_CONCURRENCY` only queues
+work in front of it. Because a search itself can take over a minute, Ext.to uses
+`EXTTO_SEARCH_TIMEOUT` (default 180s) instead of the shared indexer timeout, and
+background scrapes get `EXTTO_BACKGROUND_TIMEOUT` (default 600s) instead of the
+generic 30-second budget. Live scrapes keep `LIVE_SCRAPE_TIMEOUT`, so Ext.to
+works best in background mode (`SCRAPE_EXTTO=background`). Set
+`SCRAPER_TIMEOUT_OVERRIDES` only to use a different budget, e.g.
+`{"Extto":900}`.
 
 ## Torrent Orchestration
 

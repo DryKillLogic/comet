@@ -10,6 +10,7 @@ import aiohttp
 from comet.core.constants import INDEXER_TIMEOUT
 from comet.core.logger import logger
 from comet.core.models import settings
+from comet.core.scrape import ScrapeContext
 from comet.scrapers.base import deduplicate_torrents, gather_with_error_logging
 from comet.scrapers.jackett import JackettScraper
 from comet.scrapers.models import ScrapeRequest, ScrapeResult
@@ -55,7 +56,7 @@ class ExttoScraper(JackettScraper):
     )
     _TITLE_MATCH_THRESHOLD = 0.7
 
-    async def fetch_extto_results(self, query: str, media_type: str) -> list[dict]:
+    async def _fetch_extto_items(self, query: str, media_type: str) -> list[dict]:
         category = self._CATEGORY_BY_MEDIA_TYPE[media_type]
         async with self.session.get(
             self.url,
@@ -67,7 +68,7 @@ class ExttoScraper(JackettScraper):
                 "sort": "seeds",
                 "order": "desc",
             },
-            timeout=INDEXER_TIMEOUT,
+            timeout=settings.EXTTO_SEARCH_TIMEOUT or INDEXER_TIMEOUT,
         ) as response:
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}")
@@ -75,53 +76,68 @@ class ExttoScraper(JackettScraper):
 
         root = ET.fromstring(body)
         items = []
-        pending = []
         for element in root.findall(".//item"):
             parsed = self._parse_item(element)
-            if parsed is None:
-                continue
-            items.append(parsed)
-            if parsed["_needs_resolution"]:
-                pending.append(parsed)
+            if parsed is not None:
+                items.append(parsed)
+        return items
 
-        if pending:
-            semaphore = _resolve_semaphore()
-            max_failures = settings.EXTTO_RESOLVE_MAX_FAILURES or 6
-            failure_state = {"consecutive": 0, "tripped": False}
+    async def _resolve_pending_items(self, items: list[dict], *, deadline=None) -> None:
+        """Resolve per-release magnets, falling back to validated feed magnets."""
 
-            async def resolve_one(item):
-                async with semaphore:
-                    if failure_state["tripped"]:
-                        item["_magnet"] = item["_fallback_magnet"]
-                        return
-                    try:
-                        item["_magnet"] = await self.resolve_download_url(
-                            item["_download_url"], item["_title"]
-                        )
-                        failure_state["consecutive"] = 0
-                    except Exception as e:
-                        failure_state["consecutive"] += 1
-                        fallback = item["_fallback_magnet"]
-                        item["_magnet"] = fallback
-                        if failure_state["consecutive"] >= max_failures:
-                            if not failure_state["tripped"]:
-                                failure_state["tripped"] = True
-                                logger.warning(
-                                    "Ext.to: "
-                                    f"{failure_state['consecutive']} consecutive "
-                                    "resolution failures; using search magnets "
-                                    "for remaining items"
-                                )
-                        elif not fallback:
+        pending = [item for item in items if item["_needs_resolution"]]
+        if not pending:
+            return
+
+        remaining = None
+        if deadline is not None:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                for item in pending:
+                    item["_magnet"] = item["_fallback_magnet"]
+                return
+
+        budget = settings.EXTTO_RESOLVE_BUDGET
+        if remaining is not None:
+            budget = remaining if not budget else min(budget, remaining)
+
+        semaphore = _resolve_semaphore()
+        max_failures = settings.EXTTO_RESOLVE_MAX_FAILURES or 6
+        failure_state = {"consecutive": 0, "tripped": False}
+
+        async def resolve_one(item):
+            async with semaphore:
+                if failure_state["tripped"]:
+                    item["_magnet"] = item["_fallback_magnet"]
+                    return
+                try:
+                    item["_magnet"] = await self.resolve_download_url(
+                        item["_download_url"], item["_title"]
+                    )
+                    failure_state["consecutive"] = 0
+                except Exception as e:
+                    failure_state["consecutive"] += 1
+                    fallback = item["_fallback_magnet"]
+                    item["_magnet"] = fallback
+                    if failure_state["consecutive"] >= max_failures:
+                        if not failure_state["tripped"]:
+                            failure_state["tripped"] = True
                             logger.warning(
-                                f"Ext.to: skipping unresolved item "
-                                f"{item['_title']!r}: {type(e).__name__}: {e}"
+                                "Ext.to: "
+                                f"{failure_state['consecutive']} consecutive "
+                                "resolution failures; using search magnets "
+                                "for remaining items"
                             )
+                    elif not fallback:
+                        logger.warning(
+                            f"Ext.to: skipping unresolved item "
+                            f"{item['_title']!r}: {type(e).__name__}: {e}"
+                        )
 
-            task_items = {
-                asyncio.create_task(resolve_one(item)): item for item in pending
-            }
-            budget = settings.EXTTO_RESOLVE_BUDGET
+        task_items = {
+            asyncio.create_task(resolve_one(item)): item for item in pending
+        }
+        try:
             if budget:
                 _, unfinished = await asyncio.wait(
                     task_items.keys(), timeout=budget
@@ -140,7 +156,16 @@ class ExttoScraper(JackettScraper):
                             item["_magnet"] = item["_fallback_magnet"]
             else:
                 await asyncio.gather(*task_items)
+        except BaseException:
+            # The scrape was cancelled (usually by the manager timeout).
+            # Stop resolving immediately instead of leaving work queued at the
+            # bridge, which would keep slowing down later scrapes.
+            for task in task_items:
+                task.cancel()
+            await asyncio.gather(*task_items, return_exceptions=True)
+            raise
 
+    def _build_results(self, items: list[dict]) -> list[dict]:
         results = []
         for item in items:
             magnet = item["_magnet"]
@@ -164,6 +189,11 @@ class ExttoScraper(JackettScraper):
                 }
             )
         return results
+
+    async def fetch_extto_results(self, query: str, media_type: str) -> list[dict]:
+        items = await self._fetch_extto_items(query, media_type)
+        await self._resolve_pending_items(items)
+        return self._build_results(items)
 
     @staticmethod
     def _parse_size(value: str | None) -> int | None:
@@ -236,6 +266,10 @@ class ExttoScraper(JackettScraper):
             guid = element.findtext("guid") or ""
             title = element.findtext("title") or ""
             magnet = attrs.get("magneturl") or ""
+            if not magnet:
+                enclosure = element.find("enclosure")
+                if enclosure is not None:
+                    magnet = enclosure.get("url") or ""
             if not magnet and guid.lower().startswith("magnet:"):
                 magnet = guid
             if not magnet and link.lower().startswith("magnet:"):
@@ -249,11 +283,11 @@ class ExttoScraper(JackettScraper):
             return {
                 "_title": title,
                 "_link": link,
-                # Always prefer a per-release resolution when the bridge exposes
-                # a download URL; search-provided magnets are group-level.
-                "_magnet": None
-                if download_url
-                else (magnet if magnet_matches else None),
+                # A feed magnet whose display name matches this release is
+                # already the per-release magnet. Resolving it again would only
+                # add a FlareSolverr round-trip through the bridge, which is
+                # both slow and serialized upstream.
+                "_magnet": magnet if magnet_matches else None,
                 "_fallback_magnet": magnet if magnet_matches else None,
                 "_info_hash": normalize_info_hash(info_hash) if info_hash else None,
                 "_seeders": self._parse_seeders(attrs.get("seeders")),
@@ -261,7 +295,7 @@ class ExttoScraper(JackettScraper):
                     attrs.get("size") or element.findtext("size")
                 ),
                 "_tracker": attrs.get("indexername") or "Ext.to",
-                "_needs_resolution": bool(download_url),
+                "_needs_resolution": bool(download_url) and not magnet_matches,
                 "_download_url": download_url,
             }
         except Exception as e:
@@ -364,39 +398,83 @@ class ExttoScraper(JackettScraper):
                     return value
         raise ValueError("Ext.to download response did not contain a magnet URI")
 
+    def _outer_timeout(self, context: ScrapeContext) -> float:
+        """Use the manager's budget so resolution finishes before it fires."""
+
+        if self.timeout is not None:
+            return self.timeout
+
+        overrides = settings.SCRAPER_TIMEOUT_OVERRIDES
+        context_selector = f"extto:{context.value}"
+        if context_selector in overrides:
+            return overrides[context_selector]
+        if "extto" in overrides:
+            return overrides["extto"]
+        if context == ScrapeContext.BACKGROUND and settings.EXTTO_BACKGROUND_TIMEOUT:
+            return settings.EXTTO_BACKGROUND_TIMEOUT
+        return (
+            settings.LIVE_SCRAPE_TIMEOUT
+            if context == ScrapeContext.LIVE
+            else settings.BACKGROUND_SCRAPE_TIMEOUT
+        )
+
     async def scrape(self, request: ScrapeRequest) -> list[ScrapeResult]:
         if not self.url:
             logger.warning("Ext.to URL is not configured, skipping scrape.")
             return []
 
+        loop = asyncio.get_running_loop()
+        outer_timeout = self._outer_timeout(request.context)
+        # Leave a margin so partial results reach the manager before its own
+        # timeout cancels the scrape and discards everything.
+        deadline = loop.time() + max(0.0, outer_timeout - min(2.0, outer_timeout * 0.1))
+
         result_sets = await gather_with_error_logging(
             (
                 f"Ext.to query {query!r}",
-                self.fetch_extto_results(query, request.media_type),
+                self._fetch_extto_items(query, request.media_type),
             )
             for query in request.title_queries(include_episode_variants=True)
         )
 
+        # The same release is returned by several title queries. Deduplicate
+        # before resolving so each magnet costs at most one bridge round-trip.
+        items = []
+        seen_items = set()
+        for result_set in result_sets:
+            for item in result_set:
+                identity = (
+                    item["_download_url"]
+                    or item["_link"]
+                    or item["_fallback_magnet"]
+                )
+                if identity:
+                    if identity in seen_items:
+                        continue
+                    seen_items.add(identity)
+                items.append(item)
+
+        await self._resolve_pending_items(items, deadline=deadline)
+
         seen = set()
         tasks = []
-        for result_set in result_sets:
-            for result in result_set:
-                identity = (
-                    result.get("MagnetUri")
-                    or result.get("Link")
-                    or result.get("InfoHash")
+        for result in self._build_results(items):
+            identity = (
+                result.get("MagnetUri")
+                or result.get("Link")
+                or result.get("InfoHash")
+            )
+            if not identity or identity in seen:
+                continue
+            seen.add(identity)
+            tasks.append(
+                (
+                    f"Ext.to result {identity!r}",
+                    self.process_torrent(
+                        result, request.media_only_id, request.season
+                    ),
                 )
-                if not identity or identity in seen:
-                    continue
-                seen.add(identity)
-                tasks.append(
-                    (
-                        f"Ext.to result {identity!r}",
-                        self.process_torrent(
-                            result, request.media_only_id, request.season
-                        ),
-                    )
-                )
+            )
 
         torrents: list[ScrapeResult] = []
         for processed in await gather_with_error_logging(tasks):

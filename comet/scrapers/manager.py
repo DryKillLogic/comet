@@ -79,6 +79,15 @@ class ScraperManager:
         if normalized_name in overrides:
             return overrides[normalized_name]
 
+        if (
+            normalized_name == "extto"
+            and context == ScrapeContext.BACKGROUND
+            and settings.EXTTO_BACKGROUND_TIMEOUT
+        ):
+            # Ext.to's bridge resolves magnets through FlareSolverr, so a
+            # search plus resolution routinely exceeds the generic budget.
+            return settings.EXTTO_BACKGROUND_TIMEOUT
+
         timeout = (
             settings.LIVE_SCRAPE_TIMEOUT
             if context == ScrapeContext.LIVE
@@ -97,6 +106,9 @@ class ScraperManager:
     ):
         started_at = time.perf_counter()
         outcome = "success"
+        # Let scrapers that manage their own sub-budgets (e.g. Ext.to's
+        # resolution phase) see the same deadline the manager enforces.
+        scraper.timeout = timeout
         try:
             async with asyncio.timeout(timeout):
                 results = await scraper.scrape(request)

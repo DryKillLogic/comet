@@ -52,6 +52,19 @@ class AppSettingsTests(unittest.TestCase):
             {"zilean": 90.0, "jackett:live": 20.5},
         )
 
+    def test_extto_uses_slow_bridge_timeout_defaults(self):
+        settings = AppSettings(_env_file=None)
+
+        self.assertEqual(settings.EXTTO_SEARCH_TIMEOUT, 180)
+        self.assertEqual(settings.EXTTO_BACKGROUND_TIMEOUT, 600.0)
+
+    def test_invalid_extto_timeout_configuration_fails(self):
+        for field in ("EXTTO_SEARCH_TIMEOUT", "EXTTO_BACKGROUND_TIMEOUT"):
+            for value in (True, 0, -1, float("inf")):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ValidationError):
+                        AppSettings(_env_file=None, **{field: value})
+
     def test_invalid_scrape_timeout_configuration_fails(self):
         for field in ("LIVE_SCRAPE_TIMEOUT", "BACKGROUND_SCRAPE_TIMEOUT"):
             for value in (True, 0, -1, float("inf"), None):

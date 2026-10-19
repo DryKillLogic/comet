@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from comet.core.models import settings
+from comet.core.scrape import ScrapeContext
 from comet.scrapers.extto import ExttoScraper
 from comet.scrapers.models import ScrapeRequest
 
@@ -186,6 +187,21 @@ class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
             await scraper.fetch_extto_results("Focus", "movie")
 
         self.assertEqual(session.calls[0][1]["params"]["limit"], 25)
+
+    async def test_search_uses_extto_search_timeout(self):
+        session = _Session([_Response("<rss><channel /></rss>")])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        with patch.object(settings, "EXTTO_SEARCH_TIMEOUT", 180):
+            await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(session.calls[0][1]["timeout"], 180)
+
+    def test_manager_timeout_takes_precedence_for_resolution_deadline(self):
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper.timeout = 42.0
+
+        self.assertEqual(scraper._outer_timeout(ScrapeContext.BACKGROUND), 42.0)
 
     async def test_resolve_semaphore_is_shared_per_loop(self):
         from comet.scrapers import extto
@@ -419,6 +435,91 @@ class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolved, magnet)
         self.assertEqual(scraper._extract_info_hash(resolved), "aa" * 20)
 
+    async def test_matching_search_magnet_skips_resolution(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+          <title>Focus 2015 1080p WEBRip</title>
+          <link>https://ext.to/focus-2015-1080p-webrip-123/</link>
+          <torznab:attr name="infohash" value="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />
+          <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=Focus%202015%201080p%20WEBRip" />
+        </item></channel></rss>
+        """
+        session = _Session([_Response(search)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+        scraper.resolve_download_url = AsyncMock()
+
+        results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["InfoHash"], "a" * 40)
+        scraper.resolve_download_url.assert_not_awaited()
+        self.assertEqual(len(session.calls), 1)
+
+    async def test_enclosure_magnet_is_used(self):
+        search = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+          <title>Focus 2015 1080p WEBRip</title>
+          <enclosure url="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&amp;dn=Focus%202015%201080p%20WEBRip" type="application/x-bittorrent" />
+        </item></channel></rss>
+        """
+        session = _Session([_Response(search)])
+        scraper = ExttoScraper(None, session, "https://ext.test/api")
+
+        results = await scraper.fetch_extto_results("Focus", "movie")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["InfoHash"], "b" * 40)
+
+    async def test_expired_deadline_skips_resolution(self):
+        item = {
+            "_title": "Focus 1080p",
+            "_download_url": "https://ext.test/api?t=download&id=1",
+            "_fallback_magnet": None,
+            "_magnet": None,
+            "_needs_resolution": True,
+        }
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper.resolve_download_url = AsyncMock()
+
+        await scraper._resolve_pending_items([item], deadline=0)
+
+        scraper.resolve_download_url.assert_not_awaited()
+
+    async def test_duplicate_release_is_resolved_once_across_title_queries(self):
+        item = {
+            "_title": "Focus 1080p",
+            "_link": "https://ext.to/focus-1080p-1/",
+            "_download_url": "https://ext.test/api?t=download&guid=focus",
+            "_fallback_magnet": None,
+            "_magnet": None,
+            "_needs_resolution": True,
+            "_info_hash": None,
+            "_seeders": 1,
+            "_size": 1,
+            "_tracker": "Ext.to",
+        }
+        magnet = "magnet:?xt=urn:btih:" + "d" * 40 + "&dn=Focus%201080p"
+        request = ScrapeRequest(
+            media_type="series",
+            media_id="tt1:1:1",
+            media_only_id="tt1",
+            title="Focus",
+            season=1,
+            episode=1,
+        )
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper._fetch_extto_items = AsyncMock(return_value=[item])
+        scraper.resolve_download_url = AsyncMock(return_value=magnet)
+        scraper.process_torrent = AsyncMock(
+            return_value=[{"infoHash": "d" * 40, "fileIndex": None}]
+        )
+
+        torrents = await scraper.scrape(request)
+
+        self.assertEqual(scraper._fetch_extto_items.await_count, 3)
+        self.assertEqual(scraper.resolve_download_url.await_count, 1)
+        self.assertEqual(len(torrents), 1)
+
     async def test_missing_url_skips_scrape(self):
         scraper = ExttoScraper(None, None, None)
         scraper.fetch_extto_results = AsyncMock()
@@ -445,9 +546,21 @@ class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
             search_titles=("English", "Italiano"),
         )
         scraper = ExttoScraper(None, None, "https://ext.test/api")
-        scraper.fetch_extto_results = AsyncMock(
+        resolved_item = {
+            "_title": "Release",
+            "_link": "",
+            "_download_url": "",
+            "_fallback_magnet": "magnet:?xt=urn:btih:" + "a" * 40,
+            "_magnet": "magnet:?xt=urn:btih:" + "a" * 40,
+            "_needs_resolution": False,
+            "_info_hash": "a" * 40,
+            "_seeders": 1,
+            "_size": 1,
+            "_tracker": "Ext.to",
+        }
+        scraper._fetch_extto_items = AsyncMock(
             side_effect=[
-                [{"MagnetUri": "magnet:?xt=urn:btih:" + "a" * 40}],
+                [resolved_item],
                 RuntimeError("temporary failure"),
                 [],
                 [],
@@ -473,9 +586,9 @@ class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([torrent["infoHash"] for torrent in torrents], ["a" * 40])
         self.assertEqual(
-            {call.args[0] for call in scraper.fetch_extto_results.await_args_list},
+            {call.args[0] for call in scraper._fetch_extto_items.await_args_list},
             {"English", "English S01", "English S01E02", "Italiano", "Italiano S01", "Italiano S01E02"},
         )
         self.assertTrue(
-            all(call.args[1] == "series" for call in scraper.fetch_extto_results.await_args_list)
+            all(call.args[1] == "series" for call in scraper._fetch_extto_items.await_args_list)
         )

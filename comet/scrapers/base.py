@@ -59,6 +59,9 @@ async def gather_with_error_logging[T](
 
 class BaseScraper(ABC):
     impersonate: str | None = None
+    # Set by ScraperManager before scrape() so scrapers can bound their own
+    # sub-work (e.g. per-release resolution) to the manager's deadline.
+    timeout: float | None = None
 
     def __init__(self, manager, session: AsyncClientWrapper, url: str | None = None):
         self.manager = manager

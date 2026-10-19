@@ -113,6 +113,37 @@ class ScraperManagerTaskTests(unittest.IsolatedAsyncioTestCase):
                 manager._resolve_timeout("Prowlarr", ScrapeContext.LIVE), 20.0
             )
 
+    def test_extto_background_uses_dedicated_default_budget(self):
+        manager = ScraperManager.__new__(ScraperManager)
+
+        with (
+            patch.object(settings, "LIVE_SCRAPE_TIMEOUT", 10.0),
+            patch.object(settings, "BACKGROUND_SCRAPE_TIMEOUT", 60.0),
+            patch.object(settings, "EXTTO_BACKGROUND_TIMEOUT", 600.0),
+            patch.object(settings, "SCRAPER_TIMEOUT_OVERRIDES", {}),
+        ):
+            self.assertEqual(
+                manager._resolve_timeout("Extto", ScrapeContext.BACKGROUND), 600.0
+            )
+            self.assertEqual(
+                manager._resolve_timeout("Extto", ScrapeContext.LIVE), 10.0
+            )
+
+    def test_extto_explicit_override_wins_over_dedicated_default(self):
+        manager = ScraperManager.__new__(ScraperManager)
+
+        with (
+            patch.object(settings, "EXTTO_BACKGROUND_TIMEOUT", 600.0),
+            patch.object(
+                settings,
+                "SCRAPER_TIMEOUT_OVERRIDES",
+                {"extto:background": 900.0},
+            ),
+        ):
+            self.assertEqual(
+                manager._resolve_timeout("Extto", ScrapeContext.BACKGROUND), 900.0
+            )
+
     def test_unknown_timeout_override_is_rejected(self):
         manager = ScraperManager.__new__(ScraperManager)
         manager.scrapers = {"ZileanScraper": object()}

@@ -117,6 +117,7 @@ _POSITIVE_HTTP_OPERATION_FIELDS = (
     "EXTTO_RESOLVE_TIMEOUT",
     "EXTTO_RESOLVE_RETRY_DELAY",
     "EXTTO_RESOLVE_BUDGET",
+    "EXTTO_SEARCH_TIMEOUT",
 )
 
 
@@ -186,6 +187,8 @@ class AppSettings(ServerSettings):
     EXTTO_RESOLVE_MAX_FAILURES: int | None = 6
     EXTTO_RESOLVE_BUDGET: float | None = 450
     EXTTO_RESULT_LIMIT: int | None = 50
+    EXTTO_SEARCH_TIMEOUT: int | None = 180
+    EXTTO_BACKGROUND_TIMEOUT: float | None = 600
     GET_TORRENT_TIMEOUT: int | None = 5
     MAGNET_RESOLVE_TIMEOUT: int | None = 60
     CATALOG_TIMEOUT: int | None = 30
@@ -455,6 +458,12 @@ class AppSettings(ServerSettings):
 
     @field_validator(*_SCRAPE_TIMEOUT_FIELDS, mode="before")
     def validate_scrape_timeout(cls, value):
+        return cls._normalize_scrape_timeout(value)
+
+    @field_validator("EXTTO_BACKGROUND_TIMEOUT", mode="before")
+    def validate_optional_scrape_timeout(cls, value):
+        if value is None:
+            return None
         return cls._normalize_scrape_timeout(value)
 
     @field_validator("SCRAPER_TIMEOUT_OVERRIDES", mode="before")
