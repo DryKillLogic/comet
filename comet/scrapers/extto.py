@@ -21,22 +21,29 @@ _TORZNAB_ATTR = "{http://torznab.com/schemas/2015/feed}attr"
 # S07E04 / S7E4 / 7x04 — one episode, however the release spells it — plus the
 # multi-episode forms (S07E04E05, S07E04-E05, S07E04-05) which name several
 # episodes of the SAME season.
-_RE_SE_MARKER = re.compile(
-    r"^(?:s(\d{1,2})e(\d{1,4})((?:[\s._-]*(?:e|\-)[\s._-]*\d{1,4})*)"
-    r"|(\d{1,2})x(\d{1,4})((?:[\s._-]*(?:x|\-)[\s._-]*\d{1,4})*))$"
+_RE_SE_MARKER = re.compile(r"^(?:s(\d{1,2})e(\d{1,4})|(\d{1,2})x(\d{1,4}))$")
+# An episode range names two episodes of one season: S07E04E05, S07E04-E05,
+# S07E04-05. Read from the RAW title, because tokenisation flattens the hyphen.
+# The two-digit minimum on the bare form keeps "S07E04-5.1" (audio) out.
+_RE_EPISODE_RANGE = re.compile(
+    r"s(\d{1,2})[\s._-]*e(\d{1,4})[\s._-]*"
+    r"(?:e[\s._-]*(\d{1,4})|-[\s._-]*e?[\s._-]*(\d{2,4})(?!\d))"
 )
-_RE_RANGE_EPISODE = re.compile(r"(?:e|x|\-)[\s._-]*(\d{1,4})")
 # A season on its own: s07 / season.7 — the pack marker.
 _RE_SEASON_TOKEN = re.compile(r"^(?:s(\d{1,2})|season(\d{1,2}))$")
+# A multi-season pack names a range: S01-S03 / S01-03 / S01 - S03.
+_RE_SEASON_RANGE = re.compile(r"s(\d{1,2})[\s._-]*-[\s._-]*s?(\d{1,2})(?!\d)")
 # ext.to stops returning browse results past ~1000 rows, so that is how deep a
 # query's result set can go regardless of how many pages we are willing to read.
 _EXT_TO_RESULT_CEILING = 1000
-# A season pack holds the requested episode, but it is not that episode's own
-# release: keeping it means a result whose title names no episode at all. Off by
-# default so the walk only ever yields releases of the exact requested episode.
+# A season pack holds the requested episode, so it is a valid result even though
+# its title names no episode: the target is always the SEASON and the episode
+# only narrows it. Packs written with season markers match (S07.Complete,
+# S06-S07, S01-S07); a pack naming no season at all ("Complete Series") cannot
+# be matched by season and is not returned by a filtered walk.
 _INCLUDE_SEASON_PACKS = os.environ.get(
-    "EXTTO_INCLUDE_SEASON_PACKS", "false"
-).strip().lower() in ("1", "true", "yes", "on")
+    "EXTTO_INCLUDE_SEASON_PACKS", "true"
+).strip().lower() not in ("0", "false", "no", "off")
 _RESOLVE_SEMAPHORES = weakref.WeakKeyDictionary()
 _RESOLVE_SEMAPHORES_LOCK = threading.Lock()
 _SEARCH_SEMAPHORES = weakref.WeakKeyDictionary()
@@ -462,31 +469,44 @@ class ExttoScraper(JackettScraper):
     def _episode_marks(cls, value: str) -> set[str]:
         """Every "sxxeyy" marker a title names (a range names several)."""
 
+        raw = (value or "").lower()
         marks: set[str] = set()
-        for token in cls._release_tokens(value or ""):
+        for token in cls._release_tokens(raw):
             match = _RE_SE_MARKER.match(token)
             if not match:
                 continue
-            season = int(match.group(1) or match.group(4))
-            episode = int(match.group(2) or match.group(5))
+            season = int(match.group(1) or match.group(3))
+            episode = int(match.group(2) or match.group(4))
             marks.add(f"s{season:02d}e{episode:02d}")
-            extra = match.group(3) or match.group(6) or ""
-            for more in _RE_RANGE_EPISODE.findall(extra):
-                marks.add(f"s{season:02d}e{int(more):02d}")
+        for match in _RE_EPISODE_RANGE.finditer(raw):
+            season = int(match.group(1))
+            marks.add(f"s{season:02d}e{int(match.group(2)):02d}")
+            marks.add(f"s{season:02d}e{int(match.group(3) or match.group(4)):02d}")
         return marks
 
     @classmethod
-    def _season_marker(cls, value: str) -> int | None:
-        """Return the season a title names (S07, Season 7, S07E04), if any."""
+    def _season_marks(cls, value: str) -> set[int]:
+        """Every season a title names (S07, Season 7, S07E04, S01-S07)."""
 
-        marks = cls._episode_marks(value)
-        if marks:
-            return int(next(iter(marks))[1:3])
+        seasons = {int(mark[1:3]) for mark in cls._episode_marks(value)}
         for token in cls._release_tokens(value or ""):
             match = _RE_SEASON_TOKEN.match(token)
             if match:
-                return int(match.group(1))
-        return None
+                seasons.add(int(match.group(1)))
+        # S01-S03 covers 1, 2 and 3: the seasons in between belong to the pack
+        # even though no marker names them.
+        for match in _RE_SEASON_RANGE.finditer((value or "").lower()):
+            low, high = int(match.group(1)), int(match.group(2))
+            if low <= high and high - low <= 20:
+                seasons.update(range(low, high + 1))
+        return seasons
+
+    @classmethod
+    def _season_marker(cls, value: str) -> int | None:
+        """The first season a title names, if any."""
+
+        seasons = cls._season_marks(value)
+        return min(seasons) if seasons else None
 
     @classmethod
     def _matches_target(
@@ -501,18 +521,18 @@ class ExttoScraper(JackettScraper):
 
         if season is None:
             return True
+        # The season is always the target: another season, or a title naming no
+        # season at all, is never a match.
+        if season not in cls._season_marks(title):
+            return False
         marks = cls._episode_marks(title)
-        if episode is not None:
-            if marks:
-                # Never another season's or another episode's release. A range
-                # counts when it covers the requested episode.
-                return f"s{season:02d}e{episode:02d}" in marks
-            if not _INCLUDE_SEASON_PACKS:
-                return False
-            return cls._season_marker(title) == season
-        if marks:
-            return any(mark.startswith(f"s{season:02d}") for mark in marks)
-        return cls._season_marker(title) == season
+        if not marks:
+            # A season-level release: the pack holds the requested episode.
+            return _INCLUDE_SEASON_PACKS
+        if episode is None:
+            return True  # any episode of the season satisfies a season target
+        # A range counts when it covers the episode; another episode never does.
+        return f"s{season:02d}e{episode:02d}" in marks
 
     @classmethod
     def _magnet_matches_title(cls, magnet: str, title: str) -> bool:

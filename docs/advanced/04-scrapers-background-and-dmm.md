@@ -75,12 +75,14 @@ sits under older, popular seasons and the page matched no episode at all. A
 query that names one episode (S07E04, S7E4, 7x04) therefore asks the bridge to
 walk the **whole result set** in a single request: `pages=20&enrich=0&season=&ep=`,
 newest-first. The `season`/`ep` parameters make the bridge keep only the
-releases of that exact episode — `S07E04`, `S7E4`, `7x04`, and a range such as
-`S07E04E05` when it covers the episode — while still reading every page, so the
-~1000-result cap costs time but never precision. A release naming another
-season or another episode is never kept, and a season pack (which holds the
-episode but names none) is excluded unless `EXTTO_INCLUDE_SEASON_PACKS=true`
-is set deliberately; packs reach the addon through the season query instead. Each ext.to page is a Cloudflare-bypassed FlareSolverr round
+releases that can hold that episode while still reading every page, so the
+~1000-result cap costs time but never precision. The season is the target and
+the episode only narrows it: `S07E04`, `S7E4`, `7x04` and a range such as
+`S07E04E05` count, and so does a season pack (`S07.Complete`, or a multi-season
+`S06-S07`) because a pack holds the episode. A release of another season, or of
+another episode of the same season, is never kept. `EXTTO_INCLUDE_SEASON_PACKS`
+(default true) turns the pack rule off; a pack whose title names no season at
+all ("Complete Series") cannot be matched by season either way. Each ext.to page is a Cloudflare-bypassed FlareSolverr round
 trip, so walking pages from here would pay the challenge once per page and time
 out — one request pays it once. Every walked row is inspected and the rows
 naming the requested episode are kept; the parser downstream stays the

@@ -695,34 +695,55 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0]["episode"], 2)
         self.assertEqual([item["_title"] for item in items], ["Show S01E02 1080p"])
 
-    async def test_only_the_requested_episode_survives(self):
+    async def test_only_the_requested_episode_or_its_season_pack_survives(self):
         rows = [
             _search_item("Show S01E02 1080p"),
             _search_item("Show S01E02 720p"),
             _search_item("Show.S1E2.480p"),
             _search_item("Show S01E02E03 1080p"),      # a range covering E02
-            _search_item("Show S01 Complete 1080p"),   # pack: no episode named
+            _search_item("Show S01 Complete 1080p"),   # pack: holds the episode
             _search_item("Show S01E01 1080p"),
             _search_item("Show S01E03 1080p"),
             _search_item("Show S02E02 1080p"),         # another season
+            _search_item("Show S02 Complete 1080p"),   # another season's pack
         ]
 
         items, _calls = await self._run("Show S01E02", "series", rows, season=1, episode=2)
 
         self.assertEqual(
             [item["_title"] for item in items],
-            ["Show S01E02 1080p", "Show S01E02 720p", "Show.S1E2.480p", "Show S01E02E03 1080p"],
+            [
+                "Show S01E02 1080p",
+                "Show S01E02 720p",
+                "Show.S1E2.480p",
+                "Show S01E02E03 1080p",
+                "Show S01 Complete 1080p",
+            ],
         )
 
-    async def test_a_season_pack_is_excluded_by_default(self):
+    async def test_season_packs_can_be_switched_off(self):
         rows = [_search_item("Show S01 Complete 1080p")]
 
-        items, _calls = await self._run("Show S01E02", "series", rows, season=1, episode=2)
+        with patch.object(ext_module, "_INCLUDE_SEASON_PACKS", False):
+            items, _calls = await self._run(
+                "Show S01E02", "series", rows, season=1, episode=2
+            )
+
         self.assertEqual(items, [])
 
-        with patch.object(ext_module, "_INCLUDE_SEASON_PACKS", True):
-            items, _calls = await self._run("Show S01E02", "series", rows, season=1, episode=2)
-        self.assertEqual(len(items), 1)
+    async def test_multi_season_packs_match_but_unlabelled_ones_cannot(self):
+        rows = [
+            _search_item("Show S01-S03 Complete 1080p"),
+            _search_item("Show.Complete.Series.1080p"),
+        ]
+
+        items, _calls = await self._run("Show S02E05", "series", rows, season=2, episode=5)
+
+        self.assertEqual(
+            [item["_title"] for item in items],
+            ["Show S01-S03 Complete 1080p"],
+            "a pack written with season markers matches; 'Complete Series' names no season",
+        )
 
     async def test_title_and_keyword_queries_keep_the_seeder_sorted_single_page(self):
         for query in ("Show", "latino"):
