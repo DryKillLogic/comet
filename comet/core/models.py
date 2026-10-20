@@ -189,6 +189,11 @@ class AppSettings(ServerSettings):
     EXTTO_RESOLVE_MAX_FAILURES: int | None = 6
     EXTTO_RESOLVE_BUDGET: float | None = 450
     EXTTO_RESULT_LIMIT: int | None = 50
+    # Cap on the pages (of EXTTO_RESULT_LIMIT rows) an episode query walks.
+    # 0 walks the whole result set up to ext.to's ~1000-result ceiling; a
+    # positive value is a hard cap for slow bridges, since every page costs a
+    # FlareSolverr round trip.
+    EXTTO_EPISODE_PAGES: int | None = 0
     EXTTO_SEARCH_TIMEOUT: int | None = 180
     EXTTO_BACKGROUND_TIMEOUT: float | None = 600
     EXTTO_LIVE_TIMEOUT: float | None = 120
@@ -438,6 +443,13 @@ class AppSettings(ServerSettings):
             if normalized in {"live", "background"}:
                 return normalized
         raise ValueError("scraper mode must be false, true, both, live, or background")
+
+    @field_validator("EXTTO_EPISODE_PAGES")
+    def validate_episode_pages(cls, value):
+        # 0 means "walk the whole result set"; anything negative is a typo.
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("EXTTO_EPISODE_PAGES must be 0 or a positive integer")
+        return value
 
     @field_validator(*_POSITIVE_WORK_COUNT_FIELDS)
     def validate_positive_work_count(cls, value):

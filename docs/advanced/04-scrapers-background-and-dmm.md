@@ -69,6 +69,22 @@ limit by searching each requested title and its season/episode variants instead
 of catalog-wide terms. It sends the standard Torznab categories advertised by
 the bridge's `t=caps` endpoint (`2000` for movies, `5000` for series) and
 requests results sorted by seeders descending (`sort=seeds&order=desc`).
+Ordering is what a single page can contain: ext.to's `q` is a loose OR match
+(`Show S07E04` returns ~1000 torrents), so sorted by seeders a fresh episode
+sits under older, popular seasons and the page matched no episode at all. A
+query that names one episode (S07E04, S7E4, 7x04) therefore walks the **whole
+result set**: it is requested newest-first (`sort=age&order=desc`) and paged
+through `offset` until a short/empty page ends the set or ext.to's ~1000-result
+ceiling is reached — every row is collected, because the episode parser
+downstream is what decides validity, and stopping at the first match would drop
+qualities it would have accepted. `EXTTO_EPISODE_PAGES` (default 0 = no cap)
+puts a hard page limit on that walk for slow bridges, and the walk stops early
+when the scrape deadline leaves no time for the resolution phase, so a live
+scrape returns the pages it could read instead of being cancelled. Each page is
+a bridge round trip; `EXTTO_RESULT_LIMIT=100` (the bridge's maximum) halves
+them. Title and season queries keep the seeder-sorted single page. Merged
+results are ordered by seeders before resolution, so a spent resolution budget
+is never spent on weaker releases.
 Ext.to's native category IDs (`1`/`2`) are not used: in that mode the bridge
 can return group-level magnets shared by distinct releases, which would
 collapse separate torrents under one infohash. A feed magnet whose display name

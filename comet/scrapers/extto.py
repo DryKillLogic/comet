@@ -17,6 +17,11 @@ from comet.scrapers.models import ScrapeRequest, ScrapeResult
 from comet.utils.formatting import normalize_info_hash
 
 _TORZNAB_ATTR = "{http://torznab.com/schemas/2015/feed}attr"
+# S07E04 / S7E4 / 7x04 — one episode, however the release spells it.
+_RE_SE_MARKER = re.compile(r"^(?:s(\d{1,2})e(\d{1,4})|(\d{1,2})x(\d{1,4}))$")
+# ext.to stops returning browse results past ~1000 rows, so that is how deep a
+# query's result set can go regardless of how many pages we are willing to read.
+_EXT_TO_RESULT_CEILING = 1000
 _RESOLVE_SEMAPHORES = weakref.WeakKeyDictionary()
 _RESOLVE_SEMAPHORES_LOCK = threading.Lock()
 _SEARCH_SEMAPHORES = weakref.WeakKeyDictionary()
@@ -72,18 +77,37 @@ class ExttoScraper(JackettScraper):
     )
     _TITLE_MATCH_THRESHOLD = 0.7
 
-    async def _fetch_extto_items(self, query: str, media_type: str) -> list[dict]:
+    async def _fetch_extto_items(
+        self,
+        query: str,
+        media_type: str,
+        *,
+        sort: str = "seeds",
+        offset: int = 0,
+    ) -> list[dict]:
+        """One page of bridge results for a query.
+
+        The bridge passes ext.to's text search straight through, and that
+        search is a loose OR: "Show S07E04" matches ~1000 torrents. Ordering
+        therefore decides what a single page contains — sorted by seeders the
+        fresh episode sits under older, popular seasons, while newest-first
+        puts it on page 1. `offset` walks further pages.
+        """
+
         category = self._CATEGORY_BY_MEDIA_TYPE[media_type]
+        params = {
+            "t": "search",
+            "q": query,
+            "cat": category,
+            "limit": settings.EXTTO_RESULT_LIMIT or 50,
+            "sort": sort,
+            "order": "desc",
+        }
+        if offset:
+            params["offset"] = offset
         async with self.session.get(
             self.url,
-            params={
-                "t": "search",
-                "q": query,
-                "cat": category,
-                "limit": settings.EXTTO_RESULT_LIMIT or 50,
-                "sort": "seeds",
-                "order": "desc",
-            },
+            params=params,
             timeout=settings.EXTTO_SEARCH_TIMEOUT or INDEXER_TIMEOUT,
         ) as response:
             if response.status != 200:
@@ -96,6 +120,78 @@ class ExttoScraper(JackettScraper):
             parsed = self._parse_item(element)
             if parsed is not None:
                 items.append(parsed)
+        return items
+
+    async def _search_query_pages(
+        self, query: str, media_type: str, *, deadline: float | None = None
+    ) -> list[dict]:
+        """Fetch a query's results, walking the whole result set for an episode.
+
+        ext.to returns a loose OR match set: the query that names the episode
+        ("Show S07E04") matches ~1000 torrents, so a single page — however it is
+        ordered — cannot be trusted to contain the release. Those queries are
+        walked page by page until the result set ends (a short or empty page),
+        ext.to's ~1000-result ceiling is reached, or `EXTTO_EPISODE_PAGES`
+        caps it. Every row is kept: the episode parser downstream decides which
+        rows are valid, so stopping at the first match (or at page two) would
+        silently drop qualities the parser would have accepted.
+
+        Newest-first ordering means the pages most likely to hold a fresh
+        episode come first, so a walk cut short by the scrape deadline has still
+        seen the most probable part of the set.
+
+        Title and season queries keep the single seeder-sorted page they always
+        used: they are not hunting one release, and season packs cover older
+        episodes that no episode-query walk would reach either.
+        """
+
+        marker = self._episode_marker(query)
+        if marker is None:
+            return await self._fetch_extto_items(query, media_type)
+
+        page_size = settings.EXTTO_RESULT_LIMIT or 50
+        configured_cap = settings.EXTTO_EPISODE_PAGES or 0
+        # ext.to exposes at most ~1000 results for a query; that ceiling — not
+        # an arbitrary page count — is what ends an uncapped walk.
+        max_pages = (
+            configured_cap
+            if configured_cap > 0
+            else -(-_EXT_TO_RESULT_CEILING // page_size)
+        )
+        loop = asyncio.get_running_loop()
+
+        items: list[dict] = []
+        pages_walked = 0
+        exhausted = False
+        for page in range(max_pages):
+            if page and deadline is not None and deadline - loop.time() <= 0:
+                logger.debug(
+                    f"Ext.to: {query!r} walk stopped after {pages_walked} page(s) "
+                    f"to leave room for resolution"
+                )
+                break
+
+            page_items = await self._fetch_extto_items(
+                query, media_type, sort="age", offset=page * page_size
+            )
+            pages_walked += 1
+            if not page_items:
+                exhausted = True
+                break
+            items.extend(page_items)
+            if len(page_items) < page_size:
+                exhausted = True  # short page: the result set ends here
+                break
+
+        matches = sum(
+            1 for item in items
+            if self._episode_marker(item["_title"]) == marker
+        )
+        logger.debug(
+            f"Ext.to: {query!r} walked {pages_walked} page(s) "
+            f"({'complete' if exhausted else 'cut short'}), {len(items)} row(s), "
+            f"{matches} naming {marker}"
+        )
         return items
 
     async def _resolve_pending_items(self, items: list[dict], *, deadline=None) -> None:
@@ -323,6 +419,23 @@ class ExttoScraper(JackettScraper):
         return set(re.findall(r"[a-z0-9]+", unquote(value).lower()))
 
     @classmethod
+    def _episode_marker(cls, value: str) -> str | None:
+        """Return a normalized "sxxeyy" marker when the text names one episode.
+
+        Accepts the forms releases use interchangeably (S07E04, S7E4, 7x04), so
+        an item title can be compared against the query that asked for it.
+        """
+
+        for token in cls._release_tokens(value or ""):
+            match = _RE_SE_MARKER.match(token)
+            if not match:
+                continue
+            season = int(match.group(1) or match.group(3))
+            episode = int(match.group(2) or match.group(4))
+            return f"s{season:02d}e{episode:02d}"
+        return None
+
+    @classmethod
     def _magnet_matches_title(cls, magnet: str, title: str) -> bool:
         """Reject magnets the bridge resolved for a sibling release."""
 
@@ -464,8 +577,8 @@ class ExttoScraper(JackettScraper):
                         "Ext.to scrape deadline exceeded while queued"
                     )
                 async with asyncio.timeout(remaining):
-                    return await self._fetch_extto_items(
-                        query, request.media_type
+                    return await self._search_query_pages(
+                        query, request.media_type, deadline=deadline
                     )
 
         result_sets = await gather_with_error_logging(
@@ -489,6 +602,10 @@ class ExttoScraper(JackettScraper):
                         continue
                     seen_items.add(identity)
                 items.append(item)
+
+        # Several loose queries can each contribute rows; resolve the strongest
+        # releases first so a spent resolution budget is never wasted on them.
+        items.sort(key=lambda item: item.get("_seeders") or 0, reverse=True)
 
         await self._resolve_pending_items(items, deadline=deadline)
 
