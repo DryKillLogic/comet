@@ -19,6 +19,8 @@ from comet.utils.formatting import normalize_info_hash
 _TORZNAB_ATTR = "{http://torznab.com/schemas/2015/feed}attr"
 # S07E04 / S7E4 / 7x04 — one episode, however the release spells it.
 _RE_SE_MARKER = re.compile(r"^(?:s(\d{1,2})e(\d{1,4})|(\d{1,2})x(\d{1,4}))$")
+# A season on its own: s07 / season.7 — the pack marker.
+_RE_SEASON_TOKEN = re.compile(r"^(?:s(\d{1,2})|season(\d{1,2}))$")
 # ext.to stops returning browse results past ~1000 rows, so that is how deep a
 # query's result set can go regardless of how many pages we are willing to read.
 _EXT_TO_RESULT_CEILING = 1000
@@ -86,6 +88,8 @@ class ExttoScraper(JackettScraper):
         offset: int = 0,
         pages: int = 1,
         enrich: bool = True,
+        season: int | None = None,
+        episode: int | None = None,
     ) -> list[dict]:
         """One page of bridge results for a query.
 
@@ -111,6 +115,13 @@ class ExttoScraper(JackettScraper):
             # The bridge walks N ext.to pages on ONE FlareSolverr session: the
             # Cloudflare challenge is paid once instead of once per page.
             params["pages"] = pages
+        if pages > 1 and season is not None:
+            # The bridge filters a deep walk by the target, so a ~1000-row
+            # loose match set comes back as the releases that can hold this
+            # episode (plus its season pack) instead of raw noise.
+            params["season"] = season
+            if episode is not None:
+                params["ep"] = episode
         if not enrich:
             # Deep-walk rows are filtered here first; the few that survive are
             # resolved per release, so per-magnet enrichment on every walked
@@ -134,7 +145,13 @@ class ExttoScraper(JackettScraper):
         return items
 
     async def _search_query_pages(
-        self, query: str, media_type: str, *, deadline: float | None = None
+        self,
+        query: str,
+        media_type: str,
+        *,
+        season: int | None = None,
+        episode: int | None = None,
+        deadline: float | None = None,
     ) -> list[dict]:
         """Fetch a query's results, walking the whole result set for an episode.
 
@@ -172,11 +189,20 @@ class ExttoScraper(JackettScraper):
             return []
 
         items = await self._fetch_extto_items(
-            query, media_type, sort="age", pages=pages, enrich=False
+            query,
+            media_type,
+            sort="age",
+            pages=pages,
+            enrich=False,
+            season=season,
+            episode=episode,
         )
+        # The bridge already filters a deep walk, but an older bridge returns
+        # the raw set; this keeps the walk's promise either way (including the
+        # season packs, which hold the episode).
         matched = [
             item for item in items
-            if self._episode_marker(item["_title"]) == marker
+            if self._matches_target(item["_title"], season, episode)
         ]
         logger.debug(
             f"Ext.to: {query!r} walked {len(items)} row(s) over {pages} page(s) "
@@ -426,6 +452,41 @@ class ExttoScraper(JackettScraper):
         return None
 
     @classmethod
+    def _season_marker(cls, value: str) -> int | None:
+        """Return the season a title names (S07, Season 7, S07E04), if any."""
+
+        marker = cls._episode_marker(value)
+        if marker:
+            return int(marker[1:3])
+        for token in cls._release_tokens(value or ""):
+            match = _RE_SEASON_TOKEN.match(token)
+            if match:
+                return int(match.group(1))
+        return None
+
+    @classmethod
+    def _matches_target(
+        cls, title: str, season: int | None, episode: int | None
+    ) -> bool:
+        """Whether a release can hold the requested episode.
+
+        A season pack contains the episode, so it is kept alongside the
+        episode's own releases — dropping packs would hide a perfectly good
+        source for every episode of that season.
+        """
+
+        if season is None:
+            return True
+        marker = cls._episode_marker(title)
+        if episode is not None:
+            if marker:
+                return marker == f"s{season:02d}e{episode:02d}"
+            return cls._season_marker(title) == season
+        if marker:
+            return marker.startswith(f"s{season:02d}")
+        return cls._season_marker(title) == season
+
+    @classmethod
     def _magnet_matches_title(cls, magnet: str, title: str) -> bool:
         """Reject magnets the bridge resolved for a sibling release."""
 
@@ -568,7 +629,11 @@ class ExttoScraper(JackettScraper):
                     )
                 async with asyncio.timeout(remaining):
                     return await self._search_query_pages(
-                        query, request.media_type, deadline=deadline
+                        query,
+                        request.media_type,
+                        season=request.season,
+                        episode=request.episode,
+                        deadline=deadline,
                     )
 
         result_sets = await gather_with_error_logging(

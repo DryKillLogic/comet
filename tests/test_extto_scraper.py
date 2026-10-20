@@ -661,44 +661,54 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
     walk happens in ONE bridge request (`pages`), not one request per page.
     """
 
-    async def _run(self, query, media_type, rows):
+    async def _run(self, query, media_type, rows, season=None, episode=None):
         calls = []
 
-        async def fetch(q, _media_type, *, sort="seeds", offset=0, pages=1, enrich=True):
+        async def fetch(q, _media_type, *, sort="seeds", offset=0, pages=1,
+                        enrich=True, season=None, episode=None):
             calls.append({"query": q, "sort": sort, "offset": offset,
-                          "pages": pages, "enrich": enrich})
+                          "pages": pages, "enrich": enrich,
+                          "season": season, "episode": episode})
             return rows
 
         scraper = ExttoScraper(None, None, "https://ext.test/api")
         scraper._fetch_extto_items = fetch
-        return await scraper._search_query_pages(query, media_type), calls
+        return await scraper._search_query_pages(
+            query, media_type, season=season, episode=episode
+        ), calls
 
     async def test_episode_query_asks_the_bridge_for_the_whole_set(self):
         items, calls = await self._run(
             "Show S01E02",
             "series",
             [_search_item("Show S01E02 1080p"), _search_item("Show S01E01 1080p")],
+            season=1,
+            episode=2,
         )
 
         self.assertEqual(len(calls), 1, "one bridge request, not one per page")
         self.assertEqual(calls[0]["pages"], 20)
         self.assertEqual(calls[0]["sort"], "age")
         self.assertFalse(calls[0]["enrich"])
+        self.assertEqual(calls[0]["season"], 1)
+        self.assertEqual(calls[0]["episode"], 2)
         self.assertEqual([item["_title"] for item in items], ["Show S01E02 1080p"])
 
-    async def test_every_row_naming_the_episode_is_kept(self):
+    async def test_every_row_that_can_hold_the_episode_is_kept(self):
         rows = [
             _search_item("Show S01E02 1080p"),
             _search_item("Show S01E02 720p"),
-            _search_item("Show S01E02 480p"),
+            _search_item("Show.S1E2.480p"),
+            _search_item("Show S01 Complete 1080p"),   # a pack holds the episode
             _search_item("Show S01E01 1080p"),
+            _search_item("Show S02E02 1080p"),
         ]
 
-        items, _calls = await self._run("Show S01E02", "series", rows)
+        items, _calls = await self._run("Show S01E02", "series", rows, season=1, episode=2)
 
         self.assertEqual(
             [item["_title"] for item in items],
-            ["Show S01E02 1080p", "Show S01E02 720p", "Show S01E02 480p"],
+            ["Show S01E02 1080p", "Show S01E02 720p", "Show.S1E2.480p", "Show S01 Complete 1080p"],
         )
 
     async def test_title_and_keyword_queries_keep_the_seeder_sorted_single_page(self):
