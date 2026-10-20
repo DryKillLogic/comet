@@ -634,17 +634,6 @@ class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
             all(call.args[1] == "series" for call in scraper._fetch_extto_items.await_args_list)
         )
 
-def _search_page(titles=(), *, size=None) -> list[dict]:
-    """A realistic bridge page: `EXTTO_RESULT_LIMIT` rows unless it is the last."""
-    size = size if size is not None else (settings.EXTTO_RESULT_LIMIT or 50)
-    items = [_search_item(title) for title in titles]
-    index = 0
-    while len(items) < size:
-        items.append(_search_item(f"Show S09E{index:02d} 1080p"))
-        index += 1
-    return items
-
-
 def _search_item(title: str, seeders: int = 1) -> dict:
     slug = title.lower().replace(" ", "-")
     return {
@@ -662,127 +651,80 @@ def _search_item(title: str, seeders: int = 1) -> dict:
 
 
 class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
-    """Search ordering and page depth for the Ext.to bridge.
+    """Search ordering and depth for the Ext.to bridge.
 
     The bridge passes ext.to's text search straight through, and that search is
     a loose OR: "Show S07E04" matches ~1000 torrents. With sort=seeds the fresh
     episode sits under older, popular seasons, so a single seeder-sorted page
     matched no episode at all and the addon returned nothing for a release that
-    ext.to actually had.
+    ext.to actually had. Every page is a Cloudflare-bypassed round trip, so the
+    walk happens in ONE bridge request (`pages`), not one request per page.
     """
 
-    async def _run(self, query, media_type, pages):
+    async def _run(self, query, media_type, rows):
         calls = []
 
-        async def fetch(q, _media_type, *, sort="seeds", offset=0):
-            calls.append((q, sort, offset))
-            index = len(calls) - 1
-            return pages[index] if index < len(pages) else []
+        async def fetch(q, _media_type, *, sort="seeds", offset=0, pages=1, enrich=True):
+            calls.append({"query": q, "sort": sort, "offset": offset,
+                          "pages": pages, "enrich": enrich})
+            return rows
 
         scraper = ExttoScraper(None, None, "https://ext.test/api")
         scraper._fetch_extto_items = fetch
         return await scraper._search_query_pages(query, media_type), calls
 
-    async def test_episode_query_is_asked_newest_first(self):
-        items, calls = await self._run("Show S01E02", "series", [[_search_item("Show S01E02 1080p")]])
+    async def test_episode_query_asks_the_bridge_for_the_whole_set(self):
+        items, calls = await self._run(
+            "Show S01E02",
+            "series",
+            [_search_item("Show S01E02 1080p"), _search_item("Show S01E01 1080p")],
+        )
 
-        self.assertEqual(calls, [("Show S01E02", "age", 0)])
-        self.assertEqual(len(items), 1)
+        self.assertEqual(len(calls), 1, "one bridge request, not one per page")
+        self.assertEqual(calls[0]["pages"], 20)
+        self.assertEqual(calls[0]["sort"], "age")
+        self.assertFalse(calls[0]["enrich"])
+        self.assertEqual([item["_title"] for item in items], ["Show S01E02 1080p"])
+
+    async def test_every_row_naming_the_episode_is_kept(self):
+        rows = [
+            _search_item("Show S01E02 1080p"),
+            _search_item("Show S01E02 720p"),
+            _search_item("Show S01E02 480p"),
+            _search_item("Show S01E01 1080p"),
+        ]
+
+        items, _calls = await self._run("Show S01E02", "series", rows)
+
+        self.assertEqual(
+            [item["_title"] for item in items],
+            ["Show S01E02 1080p", "Show S01E02 720p", "Show S01E02 480p"],
+        )
 
     async def test_title_and_keyword_queries_keep_the_seeder_sorted_single_page(self):
         for query in ("Show", "latino"):
             with self.subTest(query=query):
-                _items, calls = await self._run(query, "series", [[_search_item("Show 1080p")]])
-                self.assertEqual(calls, [(query, "seeds", 0)])
+                _items, calls = await self._run(query, "series", [_search_item("Show 1080p")])
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["sort"], "seeds")
+                self.assertTrue(calls[0]["enrich"])
+                self.assertEqual(calls[0]["pages"], 1)
 
-    async def test_episode_query_keeps_walking_past_a_match(self):
-        """Every row is kept for the parser — a found match does not end the walk."""
-
-        page_size = settings.EXTTO_RESULT_LIMIT or 50
-        items, calls = await self._run(
-            "Show S01E02",
-            "series",
-            [
-                _search_page(["Show S01E02 1080p WEB"]),
-                _search_page(["Show S01E02 720p"]),
-                _search_page(["Show S01E02 480p"], size=2),
-            ],
-        )
-
-        self.assertEqual([call[2] for call in calls], [0, page_size, page_size * 2])
-        titles = [item["_title"] for item in items]
-        self.assertIn("Show S01E02 1080p WEB", titles)
-        self.assertIn("Show S01E02 720p", titles)
-        self.assertIn("Show S01E02 480p", titles)
-
-    async def test_episode_walk_covers_the_whole_result_set_by_default(self):
-        page_size = settings.EXTTO_RESULT_LIMIT or 50
-        ceiling_pages = -(-1000 // page_size)
-        pages = [_search_page() for _ in range(ceiling_pages + 5)]
-
-        _items, calls = await self._run("Show S01E02", "series", pages)
-
-        self.assertEqual(len(calls), ceiling_pages)
-        self.assertEqual(calls[-1][2], page_size * (ceiling_pages - 1))
-
-    async def test_episode_walk_stops_at_the_configured_page_cap(self):
-        page_size = settings.EXTTO_RESULT_LIMIT or 50
-        pages = [_search_page() for _ in range(10)]
-
-        with patch.object(settings, "EXTTO_EPISODE_PAGES", 3):
-            _items, calls = await self._run("Show S01E02", "series", pages)
-
-        self.assertEqual(
-            [call[2] for call in calls], [0, page_size, page_size * 2]
-        )
-
-    async def test_episode_walk_stops_when_a_page_comes_back_empty(self):
-        page_size = settings.EXTTO_RESULT_LIMIT or 50
-        _items, calls = await self._run(
-            "Show S01E02",
-            "series",
-            [_search_page(), []],
-        )
-
-        self.assertEqual([call[2] for call in calls], [0, page_size])
-
-    async def test_episode_walk_stops_on_a_short_page(self):
-        """A page shorter than the requested limit is the end of the result set."""
-
-        _items, calls = await self._run(
-            "Show S01E02",
-            "series",
-            [_search_page(size=3)],
-        )
-
-        self.assertEqual([call[2] for call in calls], [0])
-
-    async def test_a_short_first_page_ends_the_walk(self):
-        items, calls = await self._run(
-            "Show S01E02",
-            "series",
-            [_search_page(["Show S01E02 1080p WEB"], size=3)],
-        )
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(len(items), 3)
-
-    async def test_episode_walk_stops_when_the_scrape_deadline_is_gone(self):
+    async def test_a_query_with_no_budget_left_is_skipped(self):
         scraper = ExttoScraper(None, None, "https://ext.test/api")
         calls = []
 
-        async def fetch(query, _media_type, *, sort="seeds", offset=0):
-            calls.append(offset)
-            return [_search_item("Show S01E01 1080p")]
+        async def fetch(*_args, **_kwargs):
+            calls.append(1)
+            return []
 
         scraper._fetch_extto_items = fetch
-        await scraper._search_query_pages(
-            "Show S01E02",
-            "series",
-            deadline=asyncio.get_running_loop().time() - 1,
+        items = await scraper._search_query_pages(
+            "Show S01E02", "series", deadline=asyncio.get_running_loop().time() - 1
         )
 
-        self.assertEqual(calls, [0])
+        self.assertEqual(items, [])
+        self.assertEqual(calls, [])
 
     async def test_episode_marker_accepts_release_spellings(self):
         for title in ("Show S01E02 1080p", "Show.S1E2.720p", "Show.1x02.HDTV"):

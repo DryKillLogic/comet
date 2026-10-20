@@ -84,6 +84,8 @@ class ExttoScraper(JackettScraper):
         *,
         sort: str = "seeds",
         offset: int = 0,
+        pages: int = 1,
+        enrich: bool = True,
     ) -> list[dict]:
         """One page of bridge results for a query.
 
@@ -105,6 +107,15 @@ class ExttoScraper(JackettScraper):
         }
         if offset:
             params["offset"] = offset
+        if pages > 1:
+            # The bridge walks N ext.to pages on ONE FlareSolverr session: the
+            # Cloudflare challenge is paid once instead of once per page.
+            params["pages"] = pages
+        if not enrich:
+            # Deep-walk rows are filtered here first; the few that survive are
+            # resolved per release, so per-magnet enrichment on every walked
+            # row would be wasted round trips.
+            params["enrich"] = "0"
         async with self.session.get(
             self.url,
             params=params,
@@ -128,17 +139,18 @@ class ExttoScraper(JackettScraper):
         """Fetch a query's results, walking the whole result set for an episode.
 
         ext.to returns a loose OR match set: the query that names the episode
-        ("Show S07E04") matches ~1000 torrents, so a single page — however it is
-        ordered — cannot be trusted to contain the release. Those queries are
-        walked page by page until the result set ends (a short or empty page),
-        ext.to's ~1000-result ceiling is reached, or `EXTTO_EPISODE_PAGES`
-        caps it. Every row is kept: the episode parser downstream decides which
-        rows are valid, so stopping at the first match (or at page two) would
-        silently drop qualities the parser would have accepted.
+        ("Show S07E04") matches ~1000 torrents, so one page — however ordered —
+        cannot be trusted to hold the release. Such a query asks the bridge to
+        walk the whole set in a SINGLE request (`pages`), newest-first, because
+        each page fetch is a Cloudflare-bypassed round trip: issuing one request
+        per page from here would pay the challenge once per page and blow the
+        scrape timeout.
 
-        Newest-first ordering means the pages most likely to hold a fresh
-        episode come first, so a walk cut short by the scrape deadline has still
-        seen the most probable part of the set.
+        Every row of the walk is inspected, and the rows naming the requested
+        episode are kept for the parser downstream — which remains the authority
+        on validity. The walk is not stopped at the first match, so no quality
+        the parser would accept is dropped; the bridge's own request budget and
+        this scrape's deadline bound the work.
 
         Title and season queries keep the single seeder-sorted page they always
         used: they are not hunting one release, and season packs cover older
@@ -149,50 +161,28 @@ class ExttoScraper(JackettScraper):
         if marker is None:
             return await self._fetch_extto_items(query, media_type)
 
-        page_size = settings.EXTTO_RESULT_LIMIT or 50
-        configured_cap = settings.EXTTO_EPISODE_PAGES or 0
-        # ext.to exposes at most ~1000 results for a query; that ceiling — not
-        # an arbitrary page count — is what ends an uncapped walk.
-        max_pages = (
-            configured_cap
-            if configured_cap > 0
-            else -(-_EXT_TO_RESULT_CEILING // page_size)
+        pages = settings.EXTTO_EPISODE_PAGES or _EXT_TO_RESULT_CEILING // (
+            settings.EXTTO_RESULT_LIMIT or 50
         )
         loop = asyncio.get_running_loop()
-
-        items: list[dict] = []
-        pages_walked = 0
-        exhausted = False
-        for page in range(max_pages):
-            if page and deadline is not None and deadline - loop.time() <= 0:
-                logger.debug(
-                    f"Ext.to: {query!r} walk stopped after {pages_walked} page(s) "
-                    f"to leave room for resolution"
-                )
-                break
-
-            page_items = await self._fetch_extto_items(
-                query, media_type, sort="age", offset=page * page_size
+        if deadline is not None and deadline - loop.time() <= 0:
+            logger.debug(
+                f"Ext.to: no budget left to walk {query!r}; skipping the query"
             )
-            pages_walked += 1
-            if not page_items:
-                exhausted = True
-                break
-            items.extend(page_items)
-            if len(page_items) < page_size:
-                exhausted = True  # short page: the result set ends here
-                break
+            return []
 
-        matches = sum(
-            1 for item in items
+        items = await self._fetch_extto_items(
+            query, media_type, sort="age", pages=pages, enrich=False
+        )
+        matched = [
+            item for item in items
             if self._episode_marker(item["_title"]) == marker
-        )
+        ]
         logger.debug(
-            f"Ext.to: {query!r} walked {pages_walked} page(s) "
-            f"({'complete' if exhausted else 'cut short'}), {len(items)} row(s), "
-            f"{matches} naming {marker}"
+            f"Ext.to: {query!r} walked {len(items)} row(s) over {pages} page(s) "
+            f"via one bridge request, {len(matched)} naming {marker}"
         )
-        return items
+        return matched
 
     async def _resolve_pending_items(self, items: list[dict], *, deadline=None) -> None:
         """Resolve per-release magnets, falling back to validated feed magnets."""
