@@ -1,4 +1,5 @@
 import asyncio
+import os
 import re
 import threading
 import weakref
@@ -17,13 +18,25 @@ from comet.scrapers.models import ScrapeRequest, ScrapeResult
 from comet.utils.formatting import normalize_info_hash
 
 _TORZNAB_ATTR = "{http://torznab.com/schemas/2015/feed}attr"
-# S07E04 / S7E4 / 7x04 — one episode, however the release spells it.
-_RE_SE_MARKER = re.compile(r"^(?:s(\d{1,2})e(\d{1,4})|(\d{1,2})x(\d{1,4}))$")
+# S07E04 / S7E4 / 7x04 — one episode, however the release spells it — plus the
+# multi-episode forms (S07E04E05, S07E04-E05, S07E04-05) which name several
+# episodes of the SAME season.
+_RE_SE_MARKER = re.compile(
+    r"^(?:s(\d{1,2})e(\d{1,4})((?:[\s._-]*(?:e|\-)[\s._-]*\d{1,4})*)"
+    r"|(\d{1,2})x(\d{1,4})((?:[\s._-]*(?:x|\-)[\s._-]*\d{1,4})*))$"
+)
+_RE_RANGE_EPISODE = re.compile(r"(?:e|x|\-)[\s._-]*(\d{1,4})")
 # A season on its own: s07 / season.7 — the pack marker.
 _RE_SEASON_TOKEN = re.compile(r"^(?:s(\d{1,2})|season(\d{1,2}))$")
 # ext.to stops returning browse results past ~1000 rows, so that is how deep a
 # query's result set can go regardless of how many pages we are willing to read.
 _EXT_TO_RESULT_CEILING = 1000
+# A season pack holds the requested episode, but it is not that episode's own
+# release: keeping it means a result whose title names no episode at all. Off by
+# default so the walk only ever yields releases of the exact requested episode.
+_INCLUDE_SEASON_PACKS = os.environ.get(
+    "EXTTO_INCLUDE_SEASON_PACKS", "false"
+).strip().lower() in ("1", "true", "yes", "on")
 _RESOLVE_SEMAPHORES = weakref.WeakKeyDictionary()
 _RESOLVE_SEMAPHORES_LOCK = threading.Lock()
 _SEARCH_SEMAPHORES = weakref.WeakKeyDictionary()
@@ -442,22 +455,33 @@ class ExttoScraper(JackettScraper):
         an item title can be compared against the query that asked for it.
         """
 
+        marks = cls._episode_marks(value)
+        return next(iter(marks)) if marks else None
+
+    @classmethod
+    def _episode_marks(cls, value: str) -> set[str]:
+        """Every "sxxeyy" marker a title names (a range names several)."""
+
+        marks: set[str] = set()
         for token in cls._release_tokens(value or ""):
             match = _RE_SE_MARKER.match(token)
             if not match:
                 continue
-            season = int(match.group(1) or match.group(3))
-            episode = int(match.group(2) or match.group(4))
-            return f"s{season:02d}e{episode:02d}"
-        return None
+            season = int(match.group(1) or match.group(4))
+            episode = int(match.group(2) or match.group(5))
+            marks.add(f"s{season:02d}e{episode:02d}")
+            extra = match.group(3) or match.group(6) or ""
+            for more in _RE_RANGE_EPISODE.findall(extra):
+                marks.add(f"s{season:02d}e{int(more):02d}")
+        return marks
 
     @classmethod
     def _season_marker(cls, value: str) -> int | None:
         """Return the season a title names (S07, Season 7, S07E04), if any."""
 
-        marker = cls._episode_marker(value)
-        if marker:
-            return int(marker[1:3])
+        marks = cls._episode_marks(value)
+        if marks:
+            return int(next(iter(marks))[1:3])
         for token in cls._release_tokens(value or ""):
             match = _RE_SEASON_TOKEN.match(token)
             if match:
@@ -477,13 +501,17 @@ class ExttoScraper(JackettScraper):
 
         if season is None:
             return True
-        marker = cls._episode_marker(title)
+        marks = cls._episode_marks(title)
         if episode is not None:
-            if marker:
-                return marker == f"s{season:02d}e{episode:02d}"
+            if marks:
+                # Never another season's or another episode's release. A range
+                # counts when it covers the requested episode.
+                return f"s{season:02d}e{episode:02d}" in marks
+            if not _INCLUDE_SEASON_PACKS:
+                return False
             return cls._season_marker(title) == season
-        if marker:
-            return marker.startswith(f"s{season:02d}")
+        if marks:
+            return any(mark.startswith(f"s{season:02d}") for mark in marks)
         return cls._season_marker(title) == season
 
     @classmethod
