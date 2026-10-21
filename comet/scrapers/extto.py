@@ -41,6 +41,9 @@ _RE_EPISODE_RANGE = re.compile(
 # A season on its own: s07 / season.7 — the pack marker.
 _RE_SEASON_TOKEN = re.compile(r"^(?:s(\d{1,2})|season(\d{1,2}))$")
 # A multi-season pack names a range: S01-S03 / S01-03 / S01 - S03.
+# Leave room for the results to reach the manager before its own timeout.
+_RESOLVE_RESERVE = 2.0
+
 _RE_SEASON_RANGE = re.compile(r"s(\d{1,2})[\s._-]*-[\s._-]*s?(\d{1,2})(?!\d)")
 # ext.to stops returning browse results past ~1000 rows, so that is how deep a
 # query's result set can go regardless of how many pages we are willing to read.
@@ -323,36 +326,68 @@ class ExttoScraper(JackettScraper):
                             f"{item['_title']!r}: {type(e).__name__}: {e}"
                         )
 
-        task_items = {
-            asyncio.create_task(resolve_one(item)): item for item in pending
-        }
+        # Resolution runs as a sliding window, not "launch everything and
+        # cancel what did not finish": on a slow host (a busy VPS, a slow
+        # FlareSolverr) the old shape launched the whole queue, cancelled most
+        # of it at the budget and left that work running at the bridge. Here a
+        # new release is only started while the budget still has room, so a
+        # slower machine simply resolves fewer releases instead of failing.
+        queue = list(pending)
+        running: dict = {}
+        deadline_budget = (
+            None if budget is None
+            else asyncio.get_running_loop().time() + budget
+        )
+        window = max(1, settings.EXTTO_RESOLVE_CONCURRENCY or 4)
+        # Keep a slice of the budget for the results to reach the manager, but
+        # never so much that a short budget cannot resolve anything at all.
+        reserve = min(_RESOLVE_RESERVE, (budget or 0) * 0.1)
+
+        def budget_left() -> bool:
+            return (
+                deadline_budget is None
+                or asyncio.get_running_loop().time() < deadline_budget - reserve
+            )
+
         try:
-            if budget:
-                _, unfinished = await asyncio.wait(
-                    task_items.keys(), timeout=budget
+            while queue or running:
+                while queue and len(running) < window and budget_left():
+                    item = queue.pop(0)
+                    running[asyncio.create_task(resolve_one(item))] = item
+                if not running:
+                    break
+                timeout = None
+                if deadline_budget is not None:
+                    timeout = max(0.0, deadline_budget - asyncio.get_running_loop().time())
+                done, _pending = await asyncio.wait(
+                    list(running), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
                 )
-                if unfinished:
-                    logger.warning(
-                        f"Ext.to: resolution budget {budget:g}s exhausted; "
-                        f"{len(unfinished)} items left unresolved"
-                    )
-                    for task in unfinished:
-                        task.cancel()
-                    await asyncio.gather(*unfinished, return_exceptions=True)
-                    for task in unfinished:
-                        item = task_items[task]
-                        if item["_magnet"] is None:
-                            item["_magnet"] = item["_fallback_magnet"]
-            else:
-                await asyncio.gather(*task_items)
+                for task in done:
+                    running.pop(task, None)
+                if not done:
+                    break
         except BaseException:
             # The scrape was cancelled (usually by the manager timeout).
             # Stop resolving immediately instead of leaving work queued at the
             # bridge, which would keep slowing down later scrapes.
-            for task in task_items:
-                task.cancel()
-            await asyncio.gather(*task_items, return_exceptions=True)
+            for task in list(running) + list(queue):
+                if hasattr(task, "cancel"):
+                    task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
             raise
+
+        if running:
+            logger.warning(
+                f"Ext.to: resolution budget spent; {len(running) + len(queue)} "
+                f"release(s) left unresolved"
+            )
+            for task, item in list(running.items()):
+                task.cancel()
+                if item["_magnet"] is None:
+                    item["_magnet"] = item["_fallback_magnet"]
+            await asyncio.gather(*running, return_exceptions=True)
+        for item in queue:
+            item["_magnet"] = item["_fallback_magnet"]
 
     def _build_results(self, items: list[dict]) -> list[dict]:
         results = []

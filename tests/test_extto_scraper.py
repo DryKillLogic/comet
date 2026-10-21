@@ -1030,3 +1030,66 @@ class TestNoMagnetRedirect(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(len(calls), 2, "one retry, not the full three attempts")
+
+
+class TestAdaptiveResolution(unittest.IsolatedAsyncioTestCase):
+    """A slower host resolves fewer releases rather than failing.
+
+    Resolution is one bridge round trip per release, so its cost scales with the
+    machine/FlareSolverr speed. The window only starts a release while the
+    budget has room, and stops when it cannot finish another one.
+    """
+
+    def _items(self, count):
+        return [
+            {"_title": f"Show S01E02 {n}p", "_download_url": f"u{n}",
+             "_fallback_magnet": None, "_magnet": None, "_needs_resolution": True}
+            for n in range(count)
+        ]
+
+    async def test_a_slow_host_resolves_only_what_fits_the_budget(self):
+        items = self._items(10)
+        resolved = []
+
+        async def resolve(url, _title=None):
+            resolved.append(url)
+            await asyncio.sleep(0.05)
+            return "magnet:?xt=urn:btih:" + "a" * 40
+
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper.resolve_download_url = resolve
+
+        started = time.perf_counter()
+        with (
+            patch.object(settings, "EXTTO_RESOLVE_CONCURRENCY", 2),
+            patch.object(settings, "EXTTO_RESOLVE_BUDGET", 0.2),
+            patch.object(settings, "EXTTO_RESOLVE_MAX_ITEMS", 0),
+        ):
+            await scraper._resolve_pending_items(items)
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 1.0, "the budget is honoured")
+        self.assertGreater(len(resolved), 0, "work still gets done")
+        self.assertLess(len(resolved), 10, "the tail is not attempted")
+        self.assertTrue(
+            all(item["_magnet"] is None for item in items[len(resolved):]),
+            "unattempted releases keep their fallback",
+        )
+
+    async def test_a_fast_host_resolves_everything(self):
+        items = self._items(4)
+
+        async def resolve(_url, _title=None):
+            return "magnet:?xt=urn:btih:" + "a" * 40
+
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper.resolve_download_url = resolve
+
+        with (
+            patch.object(settings, "EXTTO_RESOLVE_CONCURRENCY", 2),
+            patch.object(settings, "EXTTO_RESOLVE_BUDGET", 30),
+            patch.object(settings, "EXTTO_RESOLVE_MAX_ITEMS", 0),
+        ):
+            await scraper._resolve_pending_items(items)
+
+        self.assertTrue(all(item["_magnet"] for item in items))

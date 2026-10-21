@@ -93,7 +93,11 @@ would accept is dropped. Those rows are resolved per release through
 ~30s (up to 20 magnet round trips) against ~3s without, while the rows that
 survive filtering are resolved individually anyway — at most
 `EXTTO_RESOLVE_MAX_ITEMS` (default 30) of them, best-seeded first, because each
-is a bridge round trip and 49 releases cost ~63s of one scrape. A redirect to
+is a bridge round trip and 49 releases cost ~63s of one scrape. Resolution runs
+as a sliding window that only starts a release while the budget still has room,
+so a slower host resolves fewer (still the best-seeded) releases instead of
+launching work it has to cancel. Comet's own CPU cost is negligible next to
+this: parsing and filtering a 1000-row walk response takes ~33ms. A redirect to
 the release page instead of a magnet is retried once, not three times, while `EXTTO_EPISODE_PAGES`
 (default 0 = the bridge's full ~1000-result walk) caps the depth and the scrape
 deadline still wins if resolution would be starved. Title and season queries
