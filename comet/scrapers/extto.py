@@ -17,6 +17,15 @@ from comet.scrapers.jackett import JackettScraper
 from comet.scrapers.models import ScrapeRequest, ScrapeResult
 from comet.utils.formatting import normalize_info_hash
 
+class _NoMagnetRedirect(Exception):
+    """The bridge redirected to the release page instead of a magnet.
+
+    Retried ONCE (the bridge's page fetch does recover sometimes) but not the
+    full three attempts with backoff: a dead release then costs ~2 tries instead
+    of ~6s of retries, and a scrape can hold several.
+    """
+
+
 _TORZNAB_ATTR = "{http://torznab.com/schemas/2015/feed}attr"
 # S07E04 / S7E4 / 7x04 — one episode, however the release spells it — plus the
 # multi-episode forms (S07E04E05, S07E04-E05, S07E04-05) which name several
@@ -253,6 +262,22 @@ class ExttoScraper(JackettScraper):
         if not pending:
             return
 
+        # Resolution is one bridge round trip per release (~1-3s through
+        # FlareSolverr) and it is the dominant cost once the walk returns its
+        # rows: 49 releases took 63s of a 79s scrape. The addon cannot use
+        # dozens of streams for one episode anyway, and `items` is ordered by
+        # seeders, so the tail is dropped rather than paid for.
+        resolve_cap = settings.EXTTO_RESOLVE_MAX_ITEMS or 0
+        if resolve_cap > 0 and len(pending) > resolve_cap:
+            logger.debug(
+                f"Ext.to: resolving the top {resolve_cap} of {len(pending)} "
+                f"release(s) by seeders"
+            )
+            dropped = pending[resolve_cap:]
+            pending = pending[:resolve_cap]
+            for item in dropped:
+                items.remove(item)
+
         remaining = None
         if deadline is not None:
             remaining = deadline - asyncio.get_running_loop().time()
@@ -438,6 +463,12 @@ class ExttoScraper(JackettScraper):
                 magnet = guid
             if not magnet and link.lower().startswith("magnet:"):
                 magnet = link
+            if magnet and not magnet.lower().startswith("magnet:"):
+                # The feed's enclosure carries the bridge's deferred
+                # t=download link when enrichment is off. That is not a magnet:
+                # treating it as one marked the item resolved and dropped it
+                # (no infohash), which silently threw away every walked row.
+                magnet = ""
 
             magnet_matches = bool(magnet) and self._magnet_matches_title(magnet, title)
             download_url = self._download_url_for(link)
@@ -621,6 +652,7 @@ class ExttoScraper(JackettScraper):
 
         attempts = settings.EXTTO_RESOLVE_ATTEMPTS or 3
         retry_delay = settings.EXTTO_RESOLVE_RETRY_DELAY or 1
+        redirect_failures = 0
         for attempt in range(1, attempts + 1):
             try:
                 magnet = await self._resolve_download_url_once(url)
@@ -631,6 +663,12 @@ class ExttoScraper(JackettScraper):
                         f"resolved magnet does not match release {expected_title!r}"
                     )
                 return magnet
+            except _NoMagnetRedirect as e:
+                redirect_failures += 1
+                if redirect_failures >= 2 or attempt == attempts:
+                    logger.debug(f"Ext.to: no magnet for {raw_url!r}: {e}")
+                    raise
+                await asyncio.sleep(retry_delay)
             except Exception as e:
                 if attempt == attempts:
                     raise
@@ -648,8 +686,12 @@ class ExttoScraper(JackettScraper):
             url, timeout=resolve_timeout, allow_redirects=False
         ) as response:
             location = response.headers.get("Location", "")
-            if 300 <= response.status < 400 and location.lower().startswith("magnet:"):
-                return location
+            if 300 <= response.status < 400:
+                if location.lower().startswith("magnet:"):
+                    return location
+                raise _NoMagnetRedirect(
+                    f"HTTP {response.status} to {location[:70] or 'no location'}"
+                )
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}")
             body = (await response.text()).strip()

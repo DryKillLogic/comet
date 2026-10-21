@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from xml.etree import ElementTree as ET
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -927,3 +928,105 @@ class TestQueryBudget(unittest.IsolatedAsyncioTestCase):
             any(enrich for _q, enrich in enrich_flags),
             "feed enrichment is always off: ~30s per page against ~3s",
         )
+
+
+class TestDeferredEnclosure(unittest.TestCase):
+    """A feed without enrichment carries t=download links, not magnets.
+
+    Treating that enclosure as a magnet marked every walked row resolved and
+    dropped it for having no infohash - the walk found 49 rows and the scrape
+    returned none.
+    """
+
+    def _item(self, enclosure_url, title="Show S01E02 1080p"):
+        root = ET.fromstring(
+            f'<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>'
+            f"<title>{title}</title>"
+            f"<link>{enclosure_url}</link>"
+            f'<enclosure url="{enclosure_url}" length="1" type="application/x-bittorrent"/>'
+            f"</item></channel></rss>"
+        )
+        return root.find(".//item")
+
+    def test_a_deferred_download_link_is_not_a_magnet(self):
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        item = self._item("https://ext.test/api?t=download&amp;guid=abc")
+
+        parsed = scraper._parse_item(item)
+
+        self.assertIsNone(parsed["_magnet"])
+        self.assertTrue(parsed["_needs_resolution"])
+        self.assertTrue(parsed["_download_url"])
+
+    def test_a_real_magnet_is_still_a_magnet(self):
+        magnet = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Show%20S01E02"
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+
+        parsed = scraper._parse_item(
+            self._item(magnet.replace("&", "&amp;"), title="Show S01E02")
+        )
+
+        self.assertEqual(parsed["_magnet"], magnet)
+        self.assertFalse(parsed["_needs_resolution"])
+
+
+class TestResolutionCap(unittest.IsolatedAsyncioTestCase):
+    """Resolution is one bridge round trip per release: the tail is not worth it."""
+
+    async def test_only_the_best_n_are_resolved(self):
+        items = [
+            {"_title": f"Show S01E02 {quality}", "_seeders": seeders,
+             "_needs_resolution": True}
+            for quality, seeders in [("1080p", 500), ("720p", 400), ("480p", 300), ("SD", 10)]
+        ]
+        resolved = []
+
+        async def resolve(_url, title):
+            resolved.append(title)
+            return "magnet:?xt=urn:btih:" + "a" * 40
+
+        for item in items:
+            item["_download_url"] = item["_title"]
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper.resolve_download_url = resolve
+
+        with patch.object(settings, "EXTTO_RESOLVE_MAX_ITEMS", 2):
+            await scraper._resolve_pending_items(items)
+
+        self.assertEqual(len(resolved), 2, "the two best releases are resolved")
+        self.assertEqual(len(items), 2, "the unresolved tail is dropped")
+
+
+class TestNoMagnetRedirect(unittest.IsolatedAsyncioTestCase):
+    """A redirect to the release page is final, not a transient failure."""
+
+    async def test_a_page_redirect_is_retried_at_most_once(self):
+        calls = []
+
+        class _Resp:
+            status = 302
+            headers = {"Location": "https://ext.to/some-release-123/"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+            async def text(self):
+                return ""
+
+        class _Sess:
+            def get(self, url, **kwargs):
+                calls.append(url)
+                return _Resp()
+
+        scraper = ExttoScraper(None, _Sess(), "https://ext.test/api")
+
+        with patch.object(settings, "EXTTO_RESOLVE_RETRY_DELAY", 0.01):
+            with self.assertRaises(ext_module._NoMagnetRedirect):
+                await scraper.resolve_download_url(
+                    "https://ext.test/api?t=download&guid=x", "Show S01E02 1080p"
+                )
+
+        self.assertEqual(len(calls), 2, "one retry, not the full three attempts")

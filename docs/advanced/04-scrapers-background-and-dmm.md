@@ -89,7 +89,12 @@ out — one request pays it once. Every walked row is inspected and the rows
 naming the requested episode are kept; the parser downstream stays the
 authority on validity, and nothing is cut at the first match, so no quality it
 would accept is dropped. Those rows are resolved per release through
-`t=download` (enrichment is off for the walk), while `EXTTO_EPISODE_PAGES`
+`t=download`, and no query enriches in the feed: a page with enrichment costs
+~30s (up to 20 magnet round trips) against ~3s without, while the rows that
+survive filtering are resolved individually anyway — at most
+`EXTTO_RESOLVE_MAX_ITEMS` (default 30) of them, best-seeded first, because each
+is a bridge round trip and 49 releases cost ~63s of one scrape. A redirect to
+the release page instead of a magnet is retried once, not three times, while `EXTTO_EPISODE_PAGES`
 (default 0 = the bridge's full ~1000-result walk) caps the depth and the scrape
 deadline still wins if resolution would be starved. Title and season queries
 keep the seeder-sorted single page. Merged results are ordered by seeders
