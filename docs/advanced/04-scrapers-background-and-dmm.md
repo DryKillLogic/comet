@@ -91,12 +91,16 @@ authority on validity, and nothing is cut at the first match, so no quality it
 would accept is dropped. Those rows are resolved per release through
 `t=download`, and no query enriches in the feed: a page with enrichment costs
 ~30s (up to 20 magnet round trips) against ~3s without, while the rows that
-survive filtering are resolved individually anyway — at most
-`EXTTO_RESOLVE_MAX_ITEMS` (default 30) of them, best-seeded first, because each
-is a bridge round trip and 49 releases cost ~63s of one scrape. Resolution runs
-as a sliding window that only starts a release while the budget still has room,
-so a slower host resolves fewer (still the best-seeded) releases instead of
-launching work it has to cancel. Comet's own CPU cost is negligible next to
+survive filtering are resolved individually anyway, best-seeded first, because
+each is a bridge round trip and 49 releases cost ~63s of one scrape.
+`EXTTO_RESOLVE_MAX_ITEMS` (default 0 = no cap) is only a safety valve: nothing
+is discarded by default. Resolution runs as a sliding window that only starts a
+release while the budget still has room — the reserve is
+`min(2.0, budget × 0.1)` seconds — so a slower host resolves fewer (still the
+best-seeded) releases instead of launching work it has to cancel; a fixed item
+cap could not know how slow the host is. Each scrape logs the outcome
+(`N row(s) after filtering, M resolved, K unresolved, T torrent(s) returned`), so
+a truncated resolution is visible instead of looking like a small result set. Comet's own CPU cost is negligible next to
 this: parsing and filtering a 1000-row walk response takes ~33ms. A redirect to
 the release page instead of a magnet is retried once, not three times, while `EXTTO_EPISODE_PAGES`
 (default 0 = the bridge's full ~1000-result walk) caps the depth and the scrape
