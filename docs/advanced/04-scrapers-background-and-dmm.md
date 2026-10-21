@@ -72,9 +72,10 @@ requests results sorted by seeders descending (`sort=seeds&order=desc`).
 Ordering is what a single page can contain: ext.to's `q` is a loose OR match
 (`Show S07E04` returns ~1000 torrents), so sorted by seeders a fresh episode
 sits under older, popular seasons and the page matched no episode at all. A
-query that names one episode (S07E04, S7E4, 7x04) therefore asks the bridge to
-walk the **whole result set** in a single request: `pages=20&enrich=0&season=&ep=`,
-newest-first. The `season`/`ep` parameters make the bridge keep only the
+**season** query (`Show S07`) therefore asks the bridge to walk the whole result
+set in a single request: `pages=20&enrich=0&season=&ep=`, newest-first. The walk
+runs on the season query, not the episode one: naming the episode twice (`q=Show
+S07E04` together with `season`/`ep`) made ext.to answer with nothing. The `season`/`ep` parameters make the bridge keep only the
 releases that can hold that episode while still reading every page, so the
 ~1000-result cap costs time but never precision. The season is the target and
 the episode only narrows it: `S07E04`, `S7E4`, `7x04` and a range such as
