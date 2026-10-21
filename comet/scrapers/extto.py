@@ -143,9 +143,10 @@ class ExttoScraper(JackettScraper):
             if episode is not None:
                 params["ep"] = episode
         if not enrich:
-            # Deep-walk rows are filtered here first; the few that survive are
-            # resolved per release, so per-magnet enrichment on every walked
-            # row would be wasted round trips.
+            # Enrichment costs one FlareSolverr round trip per magnet (up to 20
+            # per page) and we discard most rows anyway, so the magnet is
+            # resolved per kept release instead. Measured on the live bridge:
+            # an enriched page takes ~30s, the same page unenriched ~3s.
             params["enrich"] = "0"
         async with self.session.get(
             self.url,
@@ -196,7 +197,7 @@ class ExttoScraper(JackettScraper):
         """
 
         if not deep:
-            rows = await self._fetch_extto_items(query, media_type)
+            rows = await self._fetch_extto_items(query, media_type, enrich=False)
             if season is None:
                 return rows
             # Every query is held to the request: a release naming another
@@ -736,10 +737,30 @@ class ExttoScraper(JackettScraper):
                 f"{title} S{request.season:02d}" for title in request.query_titles
             }
 
-        result_sets = await gather_with_error_logging(
+        # The season walk is both the cheapest and the most productive query
+        # (measured: 3.3s for 49 usable rows, against ~30s for the seeder-sorted
+        # episode query returning the same rows). Run the walks first and only
+        # fall back to the title/episode queries when a walk found nothing —
+        # which is also what keeps absolute-numbered anime (no season marker)
+        # reachable through the title query.
+        all_queries = list(request.title_queries(include_episode_variants=True))
+        walk_list = [q for q in all_queries if q in walk_queries]
+        fallback_list = [q for q in all_queries if q not in walk_queries]
+
+        walked = await gather_with_error_logging(
             (f"Ext.to query {query!r}", search_one(query))
-            for query in request.title_queries(include_episode_variants=True)
+            for query in walk_list
         )
+        result_sets = walked
+        if not any(walked):
+            logger.debug(
+                "Ext.to: no season-walk result for %r; trying the title and "
+                "episode queries", request.title
+            )
+            result_sets = walked + await gather_with_error_logging(
+                (f"Ext.to query {query!r}", search_one(query))
+                for query in fallback_list
+            )
 
         # The same release is returned by several title queries. Deduplicate
         # before resolving so each magnet costs at most one bridge round-trip.

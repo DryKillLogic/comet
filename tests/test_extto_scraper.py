@@ -604,10 +604,13 @@ class ExttoScraperTests(unittest.IsolatedAsyncioTestCase):
             "_size": 1,
             "_tracker": "Ext.to",
         }
-        async def fetch(query, media_type, *, sort="seeds", offset=0):
+        async def fetch(query, media_type, *, sort="seeds", offset=0,
+                        pages=1, enrich=True, season=None, episode=None):
             if query.startswith("Italiano"):
                 raise RuntimeError("temporary failure")
-            return [resolved_item] if query == "English" else []
+            # Only the season walk answers; the title/episode fallbacks are
+            # skipped once it produces rows.
+            return [resolved_item] if query.startswith("English S01") else []
 
         scraper._fetch_extto_items = AsyncMock(side_effect=fetch)
         scraper.process_torrent = AsyncMock(
@@ -756,7 +759,10 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0]["sort"], "seeds")
-                self.assertTrue(calls[0]["enrich"])
+                self.assertFalse(
+                    calls[0]["enrich"],
+                    "enrichment costs one round trip per magnet and is always off",
+                )
                 self.assertEqual(calls[0]["pages"], 1)
 
     async def test_a_query_with_no_budget_left_is_skipped(self):
@@ -819,27 +825,105 @@ class TestTargetState(unittest.TestCase):
             "unknown",
         )
 
-    async def test_non_walk_queries_drop_wrong_releases(self):
+    def test_non_walk_queries_drop_wrong_releases(self):
         rows = [
             _search_item("Show S01E02 1080p"),
             _search_item("Show S02E02 1080p"),
             _search_item("Show S01E03 1080p"),
             _search_item("Show - 02 [1080p]"),
         ]
-        calls = []
 
-        async def fetch(q, _media_type, **_kwargs):
-            calls.append(q)
+        async def fetch(_q, _media_type, **_kwargs):
             return rows
 
         scraper = ExttoScraper(None, None, "https://ext.test/api")
         scraper._fetch_extto_items = fetch
-        items = await scraper._search_query_pages(
-            "Show", "series", season=1, episode=2, deep=False
+        items = asyncio.run(
+            scraper._search_query_pages(
+                "Show", "series", season=1, episode=2, deep=False
+            )
         )
 
         self.assertEqual(
             [item["_title"] for item in items],
             ["Show S01E02 1080p", "Show - 02 [1080p]"],
             "another season/episode is dropped; absolute numbering is kept",
+        )
+
+
+class TestQueryBudget(unittest.IsolatedAsyncioTestCase):
+    """The season walk answers first; the slow queries only run when it can't.
+
+    Measured on the live bridge for one episode: the title query cost 31s and
+    yielded 2 usable rows, the season walk 3.3s and yielded 49 (the same rows
+    the 30s episode query returned). So the fallbacks are a fallback.
+    """
+
+    def _request(self):
+        return ScrapeRequest(
+            media_type="series",
+            media_id="tt1:1:2",
+            media_only_id="tt1",
+            title="Show",
+            season=1,
+            episode=2,
+        )
+
+    async def test_the_walk_alone_is_enough_when_it_finds_rows(self):
+        calls = []
+
+        async def fetch(query, _media_type, *, sort="seeds", offset=0, pages=1,
+                        enrich=True, season=None, episode=None):
+            calls.append(query)
+            if query == "Show S01":
+                return [_search_item("Show S01E02 1080p")]
+            return []
+
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper._fetch_extto_items = fetch
+        scraper.process_torrent = AsyncMock(
+            return_value=[{"title": "Show S01E02 1080p", "infoHash": "a" * 40,
+                           "fileIndex": None, "seeders": 1, "size": 1,
+                           "tracker": "Ext.to", "sources": []}]
+        )
+
+        await scraper.scrape(self._request())
+
+        self.assertEqual(calls, ["Show S01"], "title and episode queries skipped")
+
+    async def test_the_fallbacks_run_when_the_walk_finds_nothing(self):
+        calls = []
+
+        async def fetch(query, _media_type, *, sort="seeds", offset=0, pages=1,
+                        enrich=True, season=None, episode=None):
+            calls.append(query)
+            return []
+
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper._fetch_extto_items = fetch
+
+        await scraper.scrape(self._request())
+
+        self.assertEqual(
+            sorted(calls), ["Show", "Show S01", "Show S01E02"],
+            "the fallbacks are what keep absolute-numbered releases reachable",
+        )
+
+    async def test_no_query_enriches_in_the_feed(self):
+        enrich_flags = []
+
+        async def fetch(query, _media_type, *, sort="seeds", offset=0, pages=1,
+                        enrich=True, season=None, episode=None):
+            enrich_flags.append((query, enrich))
+            return []
+
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper._fetch_extto_items = fetch
+
+        await scraper.scrape(self._request())
+
+        self.assertTrue(enrich_flags)
+        self.assertFalse(
+            any(enrich for _q, enrich in enrich_flags),
+            "feed enrichment is always off: ~30s per page against ~3s",
         )
