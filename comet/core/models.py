@@ -188,9 +188,10 @@ class AppSettings(ServerSettings):
     EXTTO_RESOLVE_RETRY_DELAY: float | None = 1
     EXTTO_RESOLVE_MAX_FAILURES: int | None = 6
     EXTTO_RESOLVE_BUDGET: float | None = 450
-    # Per-release magnet resolution is one bridge round trip each; resolve only
-    # the top N releases by seeders (0 = all). Measured: 49 releases cost ~63s.
-    EXTTO_RESOLVE_MAX_ITEMS: int | None = 30
+    # Optional cap on per-release magnet resolution (0 = no cap: resolve every
+    # release the time budget allows, best-seeded first). Deliberately 0 so a
+    # walk's results are never silently dropped by a count.
+    EXTTO_RESOLVE_MAX_ITEMS: int | None = 0
     EXTTO_RESULT_LIMIT: int | None = 50
     # Cap on the pages (of EXTTO_RESULT_LIMIT rows) an episode query walks.
     # 0 walks the whole result set up to ext.to's ~1000-result ceiling; a

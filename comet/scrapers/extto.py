@@ -272,9 +272,9 @@ class ExttoScraper(JackettScraper):
         # seeders, so the tail is dropped rather than paid for.
         resolve_cap = settings.EXTTO_RESOLVE_MAX_ITEMS or 0
         if resolve_cap > 0 and len(pending) > resolve_cap:
-            logger.debug(
-                f"Ext.to: resolving the top {resolve_cap} of {len(pending)} "
-                f"release(s) by seeders"
+            logger.warning(
+                f"Ext.to: EXTTO_RESOLVE_MAX_ITEMS={resolve_cap} drops "
+                f"{len(pending) - resolve_cap} of {len(pending)} release(s)"
             )
             dropped = pending[resolve_cap:]
             pending = pending[:resolve_cap]
@@ -889,4 +889,11 @@ class ExttoScraper(JackettScraper):
                 for torrent in processed
                 if isinstance(torrent, dict) and torrent.get("infoHash")
             )
-        return deduplicate_torrents(torrents)
+        final = deduplicate_torrents(torrents)
+        unresolved = sum(1 for item in items if not item["_magnet"])
+        logger.debug(
+            f"Ext.to: {len(items)} row(s) after filtering, "
+            f"{len(items) - unresolved} resolved, {unresolved} unresolved, "
+            f"{len(final)} torrent(s) returned"
+        )
+        return final
