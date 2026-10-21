@@ -662,7 +662,7 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
     walk happens in ONE bridge request (`pages`), not one request per page.
     """
 
-    async def _run(self, query, media_type, rows, season=None, episode=None):
+    async def _run(self, query, media_type, rows, season=None, episode=None, deep=True):
         calls = []
 
         async def fetch(q, _media_type, *, sort="seeds", offset=0, pages=1,
@@ -675,12 +675,14 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
         scraper = ExttoScraper(None, None, "https://ext.test/api")
         scraper._fetch_extto_items = fetch
         return await scraper._search_query_pages(
-            query, media_type, season=season, episode=episode
+            query, media_type, season=season, episode=episode, deep=deep
         ), calls
 
-    async def test_episode_query_asks_the_bridge_for_the_whole_set(self):
+    async def test_the_season_query_carries_the_whole_set(self):
+        """The walk runs on the SEASON query, so the marker is never repeated."""
+
         items, calls = await self._run(
-            "Show S01E02",
+            "Show S01",
             "series",
             [_search_item("Show S01E02 1080p"), _search_item("Show S01E01 1080p")],
             season=1,
@@ -688,6 +690,7 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(len(calls), 1, "one bridge request, not one per page")
+        self.assertNotIn("E02", calls[0]["query"], "the episode lives in the filter")
         self.assertEqual(calls[0]["pages"], 20)
         self.assertEqual(calls[0]["sort"], "age")
         self.assertFalse(calls[0]["enrich"])
@@ -708,7 +711,7 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
             _search_item("Show S02 Complete 1080p"),   # another season's pack
         ]
 
-        items, _calls = await self._run("Show S01E02", "series", rows, season=1, episode=2)
+        items, _calls = await self._run("Show S01", "series", rows, season=1, episode=2)
 
         self.assertEqual(
             [item["_title"] for item in items],
@@ -726,7 +729,7 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(ext_module, "_INCLUDE_SEASON_PACKS", False):
             items, _calls = await self._run(
-                "Show S01E02", "series", rows, season=1, episode=2
+                "Show S01", "series", rows, season=1, episode=2
             )
 
         self.assertEqual(items, [])
@@ -737,7 +740,7 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
             _search_item("Show.Complete.Series.1080p"),
         ]
 
-        items, _calls = await self._run("Show S02E05", "series", rows, season=2, episode=5)
+        items, _calls = await self._run("Show S02", "series", rows, season=2, episode=5)
 
         self.assertEqual(
             [item["_title"] for item in items],
@@ -748,7 +751,9 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
     async def test_title_and_keyword_queries_keep_the_seeder_sorted_single_page(self):
         for query in ("Show", "latino"):
             with self.subTest(query=query):
-                _items, calls = await self._run(query, "series", [_search_item("Show 1080p")])
+                _items, calls = await self._run(
+                    query, "series", [_search_item("Show 1080p")], deep=False
+                )
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0]["sort"], "seeds")
                 self.assertTrue(calls[0]["enrich"])
@@ -764,7 +769,8 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
 
         scraper._fetch_extto_items = fetch
         items = await scraper._search_query_pages(
-            "Show S01E02", "series", deadline=asyncio.get_running_loop().time() - 1
+            "Show S01", "series", season=1, episode=2, deep=True,
+            deadline=asyncio.get_running_loop().time() - 1,
         )
 
         self.assertEqual(items, [])
@@ -777,3 +783,63 @@ class ExttoSearchStrategyTests(unittest.IsolatedAsyncioTestCase):
         for title in ("Show S01 Complete", "Show 1080p", "Focus 1080p"):
             with self.subTest(title=title):
                 self.assertIsNone(ExttoScraper._episode_marker(title))
+
+
+class TestTargetState(unittest.TestCase):
+    """Every Ext.to query is held to the request, not just the deep walk."""
+
+    def test_releases_of_another_season_or_episode_are_wrong(self):
+        for title in (
+            "The.Rookie.S08E03.720p",
+            "The.Rookie.S06E07.1080p",
+            "The.Rookie.S07E12.1080p",
+            "The.Rookie.S17E09.1080p",
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(
+                    ExttoScraper._target_state(title, 7, 4), "wrong"
+                )
+
+    def test_the_requested_episode_is_the_target_and_its_pack_is_kept(self):
+        self.assertEqual(
+            ExttoScraper._target_state("The.Rookie.S07E04.1080p", 7, 4), "target"
+        )
+        self.assertEqual(
+            ExttoScraper._target_state("The.Rookie.S7E4.720p", 7, 4), "target"
+        )
+        self.assertEqual(
+            ExttoScraper._target_state("The.Rookie.S07.Complete", 7, 4), "pack"
+        )
+
+    def test_a_title_naming_no_season_is_left_to_the_manager(self):
+        """Absolute numbering ("Show - 04") cannot be judged here."""
+
+        self.assertEqual(
+            ExttoScraper._target_state("Dragon Ball Super - 04 [1080p]", 7, 4),
+            "unknown",
+        )
+
+    async def test_non_walk_queries_drop_wrong_releases(self):
+        rows = [
+            _search_item("Show S01E02 1080p"),
+            _search_item("Show S02E02 1080p"),
+            _search_item("Show S01E03 1080p"),
+            _search_item("Show - 02 [1080p]"),
+        ]
+        calls = []
+
+        async def fetch(q, _media_type, **_kwargs):
+            calls.append(q)
+            return rows
+
+        scraper = ExttoScraper(None, None, "https://ext.test/api")
+        scraper._fetch_extto_items = fetch
+        items = await scraper._search_query_pages(
+            "Show", "series", season=1, episode=2, deep=False
+        )
+
+        self.assertEqual(
+            [item["_title"] for item in items],
+            ["Show S01E02 1080p", "Show - 02 [1080p]"],
+            "another season/episode is dropped; absolute numbering is kept",
+        )

@@ -171,6 +171,7 @@ class ExttoScraper(JackettScraper):
         *,
         season: int | None = None,
         episode: int | None = None,
+        deep: bool = False,
         deadline: float | None = None,
     ) -> list[dict]:
         """Fetch a query's results, walking the whole result set for an episode.
@@ -194,9 +195,19 @@ class ExttoScraper(JackettScraper):
         episodes that no episode-query walk would reach either.
         """
 
-        marker = self._episode_marker(query)
-        if marker is None:
-            return await self._fetch_extto_items(query, media_type)
+        if not deep:
+            rows = await self._fetch_extto_items(query, media_type)
+            if season is None:
+                return rows
+            # Every query is held to the request: a release naming another
+            # season or another episode is dropped here instead of costing a
+            # magnet resolution round trip only for the manager to discard it.
+            # Releases naming no season at all are kept for the manager, whose
+            # parser understands absolute numbering.
+            return [
+                row for row in rows
+                if self._target_state(row["_title"], season, episode) != "wrong"
+            ]
 
         pages = settings.EXTTO_EPISODE_PAGES or _EXT_TO_RESULT_CEILING // (
             settings.EXTTO_RESULT_LIMIT or 50
@@ -224,9 +235,13 @@ class ExttoScraper(JackettScraper):
             item for item in items
             if self._matches_target(item["_title"], season, episode)
         ]
+        target = (
+            f"S{season:02d}E{episode:02d}" if episode is not None
+            else f"season {season}"
+        )
         logger.debug(
             f"Ext.to: {query!r} walked {len(items)} row(s) over {pages} page(s) "
-            f"via one bridge request, {len(matched)} naming {marker}"
+            f"in one bridge request, {len(matched)} for {target}"
         )
         return matched
 
@@ -509,6 +524,31 @@ class ExttoScraper(JackettScraper):
         return min(seasons) if seasons else None
 
     @classmethod
+    def _target_state(
+        cls, title: str, season: int | None, episode: int | None
+    ) -> str:
+        """Classify a release against the request: target / pack / wrong / unknown.
+
+        "unknown" is a title that names no season at all — an absolute-numbered
+        release ("Show - 04", common for anime) cannot be judged here, so it is
+        left for the manager's episode parser instead of being dropped.
+        """
+
+        if season is None:
+            return "unknown"
+        seasons = cls._season_marks(title)
+        if not seasons:
+            return "unknown"
+        if season not in seasons:
+            return "wrong"
+        marks = cls._episode_marks(title)
+        if not marks:
+            return "pack" if _INCLUDE_SEASON_PACKS else "wrong"
+        if episode is None:
+            return "target"
+        return "target" if f"s{season:02d}e{episode:02d}" in marks else "wrong"
+
+    @classmethod
     def _matches_target(
         cls, title: str, season: int | None, episode: int | None
     ) -> bool:
@@ -681,8 +721,20 @@ class ExttoScraper(JackettScraper):
                         request.media_type,
                         season=request.season,
                         episode=request.episode,
+                        deep=query in walk_queries,
                         deadline=deadline,
                     )
+
+        # The deep walk runs on the SEASON query: it names the season (the
+        # target) without repeating the episode marker, and the bridge filters
+        # its rows to the requested episode. Walking the episode query instead
+        # duplicated the marker ("... S01E14 S01E14"), which ext.to answers
+        # with nothing, and matched more noise for no benefit.
+        walk_queries = set()
+        if request.media_type == "series" and request.season is not None:
+            walk_queries = {
+                f"{title} S{request.season:02d}" for title in request.query_titles
+            }
 
         result_sets = await gather_with_error_logging(
             (f"Ext.to query {query!r}", search_one(query))
